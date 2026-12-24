@@ -1,0 +1,16 @@
+# Local secrets and environment files
+secrets/
+database/secrets/
+.env
+.env.*
+!.env.example
+*.pem
+
+# Dependencies and build output
+node_modules/
+database/node_modules/
+backend/node_modules/
+backend/dist/
+dist/
+frontend/dist/
+frontend/node_modules/

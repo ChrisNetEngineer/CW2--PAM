@@ -1,0 +1,579 @@
+import { type FormEvent, useEffect, useState } from 'react'
+import { useNavigate } from 'react-router'
+import { ActionMenu } from '@/components/ActionMenu'
+import { RefreshButton } from '@/components/RefreshButton'
+import { useAuth } from '@/features/auth/AuthProvider'
+import {
+  createAccount,
+  deleteAccount,
+  fetchAccountSafes,
+  fetchAccountTargets,
+  fetchAccounts,
+  requestSession,
+  updateAccount,
+  verifyAccount,
+  type AssignableSafe,
+  type AssignableTarget,
+  type ManagedAccount,
+} from '@/lib/api'
+
+function statusLabel(status: ManagedAccount['status']): string {
+  if (status === 'active') {
+    return 'Active'
+  }
+  if (status === 'disabled') {
+    return 'Disabled'
+  }
+  if (status === 'quarantined') {
+    return 'Quarantined'
+  }
+  return 'Archived'
+}
+
+function credentialLabel(state: ManagedAccount['credentialState']): string {
+  if (state === 'verified') {
+    return 'Verified'
+  }
+  if (state === 'rotation_pending') {
+    return 'Rotation pending'
+  }
+  if (state === 'unknown') {
+    return 'Unknown'
+  }
+  return 'Unverified'
+}
+
+export function AccountsPage() {
+  const { user } = useAuth()
+  const navigate = useNavigate()
+  const administrator = user?.role === 'administrator'
+  const [accounts, setAccounts] = useState<ManagedAccount[]>([])
+  const [safes, setSafes] = useState<AssignableSafe[]>([])
+  const [targets, setTargets] = useState<AssignableTarget[]>([])
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(5)
+  const [total, setTotal] = useState(0)
+  const [tab, setTab] = useState<'view' | 'add'>('view')
+  const [safeId, setSafeId] = useState('')
+  const [targetId, setTargetId] = useState('')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [verifyingId, setVerifyingId] = useState<string | null>(null)
+  const [connectingId, setConnectingId] = useState<string | null>(null)
+
+  const pageCount = Math.max(1, Math.ceil(total / pageSize))
+
+  async function loadTargets(nextSafeId: string) {
+    if (!nextSafeId) {
+      setTargets([])
+      setTargetId('')
+      return
+    }
+    const nextTargets = await fetchAccountTargets(nextSafeId)
+    setTargets(nextTargets)
+    setTargetId((current) => {
+      if (nextTargets.some((target) => target.id === current)) {
+        return current
+      }
+      return nextTargets[0]?.id ?? ''
+    })
+  }
+
+  async function reload(nextPage = page) {
+    const nextAccounts = await fetchAccounts(nextPage)
+    setAccounts(nextAccounts.items)
+    setPage(nextAccounts.page)
+    setPageSize(nextAccounts.pageSize)
+    setTotal(nextAccounts.total)
+
+    if (!administrator) {
+      return
+    }
+
+    const nextSafes = await fetchAccountSafes()
+    setSafes(nextSafes)
+    const selectedSafe = nextSafes.some((safe) => safe.id === safeId) ? safeId : (nextSafes[0]?.id ?? '')
+    setSafeId(selectedSafe)
+    await loadTargets(selectedSafe)
+  }
+
+  function canStartSession(account: ManagedAccount): boolean {
+    return (
+      !administrator &&
+      Boolean(account.canConnect) &&
+      (account.protocol === 'SSH' || account.protocol === 'RDP') &&
+      account.status === 'active' &&
+      account.credentialState === 'verified'
+    )
+  }
+
+  useEffect(() => {
+    document.title = 'Accounts'
+  }, [])
+
+  useEffect(() => {
+    reload()
+      .catch((caught: unknown) => {
+        setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+      })
+      .finally(() => {
+        setLoading(false)
+      })
+  }, [])
+
+  async function handleSafeChange(nextSafeId: string) {
+    setSafeId(nextSafeId)
+    setError(null)
+    try {
+      await loadTargets(nextSafeId)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to load targets.')
+    }
+  }
+
+  async function handleCreate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!user) {
+      return
+    }
+
+    const nextUsername = username.trim()
+    if (!safeId || !targetId || !nextUsername || !password) {
+      setError('Enter the safe, target, username, and password.')
+      return
+    }
+    if (!/^[a-z_][a-z0-9._-]{0,127}$/i.test(nextUsername)) {
+      setError('Username must start with a letter or underscore and use only letters, numbers, dots, underscores, or hyphens.')
+      return
+    }
+
+    setError(null)
+    setSaving(true)
+    try {
+      await createAccount(user.csrfToken, {
+        safeId,
+        targetId,
+        username: nextUsername,
+        password,
+      })
+      setUsername('')
+      setPassword('')
+      await reload(1)
+      setTab('view')
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to enrol the account.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleVerify(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setVerifyingId(account.id)
+    try {
+      const verified = await verifyAccount(user.csrfToken, account.id)
+      setNotice(verified.message)
+      await reload()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to verify the account.')
+    } finally {
+      setVerifyingId(null)
+    }
+  }
+
+  async function handleConnect(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setConnectingId(account.id)
+    try {
+      const requested = await requestSession(user.csrfToken, account.id)
+      await navigate(`/session?id=${encodeURIComponent(requested.sessionId)}`, {
+        state: { ticket: requested.ticket },
+      })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to start the session.')
+    } finally {
+      setConnectingId(null)
+    }
+  }
+
+  async function handleDelete(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    if (!window.confirm(`Delete ${account.username}? This cannot be undone.`)) {
+      return
+    }
+    setError(null)
+    try {
+      await deleteAccount(user.csrfToken, account.id)
+      const nextPage = accounts.length === 1 && page > 1 ? page - 1 : page
+      await reload(nextPage)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to delete the account.')
+    }
+  }
+
+  async function handleStatusChange(account: ManagedAccount, status: 'active' | 'disabled' | 'archived') {
+    if (!user) {
+      return
+    }
+    if (status === 'archived' && !window.confirm(`Archive ${account.username}? The account will leave this list.`)) {
+      return
+    }
+    setError(null)
+    try {
+      await updateAccount(user.csrfToken, account.id, status)
+      const nextPage = status === 'archived' && accounts.length === 1 && page > 1 ? page - 1 : page
+      await reload(nextPage)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to update the account.')
+    }
+  }
+
+  return (
+    <section className={`w-full ${administrator ? '' : 'mx-auto max-w-3xl'}`}>
+      <div>
+        <p className="text-sm font-medium text-brand">{administrator ? 'Administration' : 'Remote access'}</p>
+        <h2 className="mt-2 text-3xl font-semibold tracking-tight sm:text-4xl">
+          {administrator ? 'Accounts' : 'Connect'}
+        </h2>
+        <p className="mt-3 text-base text-muted sm:text-lg">
+          {administrator
+            ? 'Privileged accounts belong to a safe and a registered target. The password is stored encrypted and is never shown here.'
+            : 'Choose a verified account and connect. The password stays on the server.'}
+        </p>
+      </div>
+
+      <div className={`mt-6 flex flex-wrap items-center gap-3 ${administrator ? 'justify-between' : 'justify-end'}`}>
+        {administrator ? (
+          <div role="tablist" aria-label="Account management" className="flex gap-2">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'view'}
+              onClick={() => setTab('view')}
+              className={`rounded-md px-4 py-2 text-sm font-medium ${
+                tab === 'view' ? 'bg-brand text-white' : 'border border-line bg-panel text-ink hover:bg-slate-100'
+              }`}
+            >
+              View accounts
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'add'}
+              onClick={() => setTab('add')}
+              className={`rounded-md px-4 py-2 text-sm font-medium ${
+                tab === 'add' ? 'bg-brand text-white' : 'border border-line bg-panel text-ink hover:bg-slate-100'
+              }`}
+            >
+              Add account
+            </button>
+          </div>
+        ) : null}
+        <RefreshButton
+          refreshing={refreshing}
+          onRefresh={() => {
+            setRefreshing(true)
+            setError(null)
+            void reload()
+              .catch((caught: unknown) => {
+                setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+              })
+              .finally(() => {
+                setRefreshing(false)
+              })
+          }}
+        />
+      </div>
+
+      {error ? (
+        <p role="alert" className="mt-6 rounded-md border border-line bg-panel px-4 py-3 text-base">
+          {error}
+        </p>
+      ) : null}
+
+      {notice ? (
+        <p className="mt-6 rounded-md border border-line bg-panel px-4 py-3 text-base">
+          {notice}
+        </p>
+      ) : null}
+
+      {administrator && tab === 'add' ? (
+        <form className="mt-6 rounded-xl border border-line bg-panel p-6 shadow-sm" onSubmit={handleCreate}>
+          <h3 className="text-xl font-semibold">Add account</h3>
+          <div className="mt-5 grid gap-4 md:grid-cols-2">
+            <label className="block text-sm font-medium">
+              Safe
+              <select
+                value={safeId}
+                onChange={(event) => {
+                  void handleSafeChange(event.target.value)
+                }}
+                className="mt-2 w-full rounded-md border border-line bg-white px-3 py-2 text-base"
+              >
+                {safes.map((safe) => (
+                  <option key={safe.id} value={safe.id}>
+                    {safe.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-sm font-medium">
+              Target
+              <select
+                value={targetId}
+                onChange={(event) => setTargetId(event.target.value)}
+                className="mt-2 w-full rounded-md border border-line bg-white px-3 py-2 text-base"
+              >
+                {targets.map((target) => (
+                  <option key={target.id} value={target.id}>
+                    {target.name} ({target.platformName})
+                  </option>
+                ))}
+              </select>
+              {targets.length === 0 ? (
+                <span className="mt-1 block text-sm font-normal text-muted">
+                  Register an enabled target in this safe first.
+                </span>
+              ) : null}
+            </label>
+            <label className="block text-sm font-medium">
+              Username
+              <input
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                className="mt-2 w-full rounded-md border border-line px-3 py-2 text-base"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <label className="block text-sm font-medium">
+              Password
+              <input
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                className="mt-2 w-full rounded-md border border-line px-3 py-2 text-base"
+                autoComplete="new-password"
+              />
+              <span className="mt-1 block text-sm font-normal text-muted">
+                Enter the current password for this target account. It is submitted once and never returned.
+              </span>
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={saving || !safeId || !targetId}
+            className="mt-5 rounded-md bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand-strong disabled:opacity-70"
+          >
+            {saving ? 'Saving...' : 'Add account'}
+          </button>
+        </form>
+      ) : administrator ? (
+        <div className="mt-6 overflow-x-auto rounded-xl border border-line bg-panel shadow-sm">
+          <table className="min-w-full text-left text-sm">
+            <thead className="border-b border-line text-muted">
+              <tr>
+                <th className="px-4 py-3 font-medium">Username</th>
+                <th className="px-4 py-3 font-medium">Safe</th>
+                <th className="px-4 py-3 font-medium">Target</th>
+                <th className="px-4 py-3 font-medium">Platform</th>
+                <th className="px-4 py-3 font-medium">Status</th>
+                <th className="px-4 py-3 font-medium">Credential</th>
+                <th className="px-4 py-3 font-medium">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((account) => (
+                <tr key={account.id} className="border-b border-line last:border-b-0">
+                  <td className="px-4 py-4 font-medium">{account.username}</td>
+                  <td className="px-4 py-4">{account.safeName}</td>
+                  <td className="px-4 py-4">{account.targetName}</td>
+                  <td className="px-4 py-4">{account.platformName}</td>
+                  <td className="px-4 py-4">{statusLabel(account.status)}</td>
+                  <td className="px-4 py-4">{credentialLabel(account.credentialState)}</td>
+                  <td className="px-4 py-4">
+                    <ActionMenu
+                      label={`Actions for ${account.username}`}
+                      items={[
+                        {
+                          label: verifyingId === account.id ? 'Verifying...' : 'Verify',
+                          disabled: account.status !== 'active' || verifyingId === account.id,
+                          onSelect: () => {
+                            void handleVerify(account)
+                          },
+                        },
+                        {
+                          label: account.status === 'active' ? 'Disable' : 'Enable',
+                          onSelect: () => {
+                            void handleStatusChange(account, account.status === 'active' ? 'disabled' : 'active')
+                          },
+                        },
+                        {
+                          label: 'Archive',
+                          onSelect: () => {
+                            void handleStatusChange(account, 'archived')
+                          },
+                        },
+                        {
+                          label: 'Delete',
+                          danger: true,
+                          onSelect: () => {
+                            void handleDelete(account)
+                          },
+                        },
+                      ]}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {loading ? <p className="px-4 py-4 text-sm text-muted">Loading accounts...</p> : null}
+          {!loading && accounts.length === 0 ? <p className="px-4 py-4 text-sm text-muted">No accounts enrolled.</p> : null}
+          <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3">
+            <p className="text-sm text-muted">
+              Page {page} of {pageCount}
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => {
+                  void reload(page - 1).catch((caught: unknown) => {
+                    setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+                  })
+                }}
+                className="rounded-md border border-line px-3 py-2 text-sm font-medium hover:bg-slate-100 disabled:opacity-50"
+              >
+                Previous page
+              </button>
+              <button
+                type="button"
+                disabled={page >= pageCount}
+                onClick={() => {
+                  void reload(page + 1).catch((caught: unknown) => {
+                    setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+                  })
+                }}
+                className="rounded-md border border-line px-3 py-2 text-sm font-medium hover:bg-slate-100 disabled:opacity-50"
+              >
+                Next page
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-6 space-y-3">
+          {loading ? <p className="rounded-2xl border border-line px-5 py-8 text-sm text-muted">Loading accounts...</p> : null}
+          {!loading && accounts.length === 0 ? (
+            <p className="rounded-2xl border border-line px-5 py-8 text-sm text-muted">No accounts are available to connect.</p>
+          ) : null}
+          {accounts.map((account) => {
+            const ready = canStartSession(account)
+            return (
+              <article key={account.id} className="rounded-2xl border border-line bg-white p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="truncate text-lg font-semibold">{account.username}</h3>
+                    <p className="mt-1 text-sm text-muted">
+                      {account.platformName} · {account.targetName}
+                    </p>
+                    <p className="mt-1 text-sm text-muted">{account.safeName}</p>
+                  </div>
+                  <ActionMenu
+                    label={`Actions for ${account.username}`}
+                    items={[
+                      {
+                        label: 'Delete',
+                        danger: true,
+                        onSelect: () => {
+                          void handleDelete(account)
+                        },
+                      },
+                    ]}
+                  />
+                </div>
+                <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap gap-2">
+                    <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-ink">
+                      {statusLabel(account.status)}
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                        account.credentialState === 'verified' ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-ink'
+                      }`}
+                    >
+                      {credentialLabel(account.credentialState)}
+                    </span>
+                  </div>
+                  {account.canConnect && (account.protocol === 'SSH' || account.protocol === 'RDP') ? (
+                    <button
+                      type="button"
+                      disabled={!ready || connectingId === account.id}
+                      onClick={() => {
+                        void handleConnect(account)
+                      }}
+                      className="inline-flex w-full items-center justify-center rounded-xl bg-brand px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                    >
+                      {connectingId === account.id ? 'Connecting...' : 'Connect'}
+                    </button>
+                  ) : (
+                    <p className="text-sm text-muted">Connect is not available for this account.</p>
+                  )}
+                </div>
+              </article>
+            )
+          })}
+          {total > pageSize ? (
+            <div className="flex flex-col gap-3 pt-2 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-sm text-muted">
+                Page {page} of {pageCount}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={page <= 1}
+                  onClick={() => {
+                    void reload(page - 1).catch((caught: unknown) => {
+                      setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+                    })
+                  }}
+                  className="flex-1 rounded-xl border border-line px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 sm:flex-none"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={page >= pageCount}
+                  onClick={() => {
+                    void reload(page + 1).catch((caught: unknown) => {
+                      setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
+                    })
+                  }}
+                  className="flex-1 rounded-xl border border-line px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50 sm:flex-none"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
+  )
+}

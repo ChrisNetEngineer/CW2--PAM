@@ -1,0 +1,2 @@
+ALTER TABLE safe_members
+  ADD COLUMN can_show_password BOOLEAN NOT NULL DEFAULT FALSE;

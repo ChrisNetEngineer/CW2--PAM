@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --color-canvas: #ffffff;
+  --color-panel: #ffffff;
+  --color-ink: #1b2430;
+  --color-muted: #5b6775;
+  --color-line: #e6ebf0;
+  --color-brand: #1f4e79;
+  --color-brand-strong: #16385a;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+html.session-lock,
+html.session-lock body,
+html.session-lock #root {
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+}
+
+.sidebar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #c5ced8 transparent;
+}
