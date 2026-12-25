@@ -37,32 +37,39 @@ export function PieChart({
   })
 
   return (
-    <article className="flex h-full min-h-0 flex-col rounded-xl border border-line bg-panel p-3 shadow-sm">
+    <article className="flex h-full min-h-0 flex-col rounded-xl border border-line bg-panel p-2 shadow-sm">
       <h3 className="shrink-0 text-base font-semibold">{title}</h3>
       {total === 0 ? (
         <p className="mt-4 text-sm text-muted">{emptyLabel}</p>
       ) : (
-        <div className="mt-2 flex min-h-0 flex-1 flex-col items-center justify-center gap-2 sm:flex-row sm:items-center sm:gap-3">
-          <svg viewBox="0 0 160 160" className="h-28 w-28 shrink-0 sm:h-full sm:max-h-40 sm:w-auto sm:max-w-[52%]" role="img" aria-label={`${title}: ${total} total`}>
-            {visible.length === 1 ? (
-              <>
-                <circle cx="80" cy="80" r="74" fill={visible[0]?.color} />
-                <circle cx="80" cy="80" r="44" fill="#ffffff" />
-              </>
-            ) : (
-              arcs.map((slice) => (
-                <path key={slice.key} d={donutSlice(80, 80, 74, 44, slice.start, slice.end)} fill={slice.color} />
-              ))
-            )}
-            <text x="80" y="88" textAnchor="middle" className="fill-ink text-[30px] font-semibold">
-              {total}
-            </text>
-          </svg>
-          <ul className="min-w-0 flex-1 space-y-1">
+        <div className="mt-1 flex min-h-0 flex-1 flex-col items-center justify-center gap-2 sm:flex-row sm:items-center sm:justify-center sm:gap-3">
+          <div className="flex h-36 w-36 shrink-0 items-center justify-center sm:aspect-square sm:h-[min(100%,13.5rem)] sm:w-auto">
+            <svg
+              viewBox="0 0 160 160"
+              className="aspect-square h-full w-full"
+              role="img"
+              aria-label={`${title}: ${total} total`}
+            >
+              {visible.length === 1 ? (
+                <>
+                  <circle cx="80" cy="80" r="72" fill={visible[0]?.color} />
+                  <circle cx="80" cy="80" r="46" fill="#ffffff" />
+                </>
+              ) : (
+                arcs.map((slice) => (
+                  <path key={slice.key} d={donutSlice(80, 80, 72, 46, slice.start, slice.end)} fill={slice.color} />
+                ))
+              )}
+              <text x="80" y="86" textAnchor="middle" className="fill-ink text-[28px] font-semibold">
+                {total}
+              </text>
+            </svg>
+          </div>
+          <ul className="grid w-full shrink-0 grid-cols-1 gap-y-1 sm:flex sm:w-[8.75rem] sm:flex-col sm:justify-center sm:gap-2">
             {slices.map((slice) => (
-              <li key={slice.key} className="flex items-center justify-between gap-2 text-sm">
+              <li key={slice.key} className="flex items-center justify-between gap-1.5 text-xs sm:text-sm">
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: slice.color }} />
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: slice.color }} />
                   <span className="truncate text-ink">{slice.label}</span>
                 </span>
                 <span className="shrink-0 font-medium text-ink">

@@ -99,11 +99,11 @@ export function DashboardPage() {
           <article key={card.key} className="rounded-xl border border-line bg-panel px-3 py-2 shadow-sm">
             <h3 className="text-xs font-semibold tracking-wide text-muted uppercase">{card.label}</h3>
             {card.key === 'activeSessions' ? (
-              <Link to="/sessions?status=live" className="mt-1 block text-2xl font-semibold text-ink hover:text-brand">
+              <Link to="/sessions?status=live" className="mt-0.5 block text-2xl font-semibold text-ink hover:text-brand">
                 {summary ? summary.counts[card.key] : '—'}
               </Link>
             ) : (
-              <p className="mt-1 text-2xl font-semibold">{summary ? summary.counts[card.key] : '—'}</p>
+              <p className="mt-0.5 text-2xl font-semibold">{summary ? summary.counts[card.key] : '—'}</p>
             )}
           </article>
         ))}
@@ -112,7 +112,7 @@ export function DashboardPage() {
       {!summary && !error ? <p className="mt-3 text-sm text-muted">Loading charts...</p> : null}
 
       {summary ? (
-        <div className="mt-3 grid min-h-0 flex-1 grid-cols-2 grid-rows-[minmax(0,1.35fr)_minmax(0,1fr)] gap-2">
+        <div className="mt-3 grid min-h-0 flex-1 grid-cols-2 grid-rows-[minmax(0,1.55fr)_minmax(0,1fr)] gap-2">
           <PieChart
             title="Account credentials"
             slices={withColors(summary.charts.accountCredentials, credentialColors, '#1f4e79')}

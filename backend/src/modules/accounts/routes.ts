@@ -8,6 +8,7 @@ import { encryptCredential } from '../../security/vault.js'
 import { writeAuditEvent } from '../audit/write.js'
 import { requireAdministrator, requireSession } from '../auth/guard.js'
 import { canSeeSafe, deleteAccounts, hasLiveAccountUse } from '../inventory/remove.js'
+import { rotateManagedAccount } from './rotate.js'
 import { verifyManagedAccount } from './verify.js'
 
 const createAccountSchema = z
@@ -91,6 +92,7 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
       }
 
       const administrator = session.role === 'administrator'
+      const archivedOnly = administrator && req.query.archived === '1'
       const visibleAccountSql = `
         FROM accounts
         JOIN safes ON safes.id = accounts.safe_id
@@ -103,7 +105,7 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
         LEFT JOIN safe_role_grants
           ON safe_role_grants.safe_id = accounts.safe_id
          AND safe_role_grants.role_id = users.role_id
-       WHERE accounts.status <> 'archived'
+       WHERE ${archivedOnly ? "accounts.status = 'archived'" : "accounts.status <> 'archived'"}
          AND safes.status = 'active'
          AND (
            $2::boolean
@@ -374,8 +376,44 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
 
     try {
       const session = await requireSession(pool, config, req, res, { requireCsrf: true })
-      if (!session || !requireAdministrator(session, res)) {
+      if (!session) {
         return
+      }
+
+      if (session.role !== 'administrator') {
+        const access = await pool.query<{ can_read: boolean; can_connect: boolean }>(
+          `SELECT
+             (
+               COALESCE(safe_members.can_read, FALSE)
+               OR COALESCE(safe_role_grants.can_read, FALSE)
+             ) AS can_read,
+             (
+               COALESCE(safe_members.can_connect, FALSE)
+               OR COALESCE(safe_role_grants.can_connect, FALSE)
+             ) AS can_connect
+             FROM accounts
+             JOIN safes ON safes.id = accounts.safe_id
+             JOIN users ON users.id = $1
+             LEFT JOIN safe_members
+               ON safe_members.safe_id = accounts.safe_id
+              AND safe_members.user_id = users.id
+             LEFT JOIN safe_role_grants
+               ON safe_role_grants.safe_id = accounts.safe_id
+              AND safe_role_grants.role_id = users.role_id
+            WHERE accounts.id = $2
+              AND accounts.status <> 'archived'
+              AND safes.status = 'active'`,
+          [session.id, accountId],
+        )
+        const permission = access.rows[0]
+        if (!permission?.can_read) {
+          res.status(404).json(errorBody('NOT_FOUND', 'Unknown account.', requestId))
+          return
+        }
+        if (!permission.can_connect) {
+          res.status(403).json(errorBody('FORBIDDEN', 'Connect permission is required to verify this account.', requestId))
+          return
+        }
       }
 
       const verified = await verifyManagedAccount(pool, config, {
@@ -420,6 +458,63 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
     }
   })
 
+  router.post('/:id/rotate', async (req, res) => {
+    const requestId = res.locals.requestId as string
+    const accountId = req.params.id
+
+    if (!z.string().uuid().safeParse(accountId).success) {
+      res.status(404).json(errorBody('NOT_FOUND', 'Unknown account.', requestId))
+      return
+    }
+
+    try {
+      const session = await requireSession(pool, config, req, res, { requireCsrf: true })
+      if (!session || !requireAdministrator(session, res)) {
+        return
+      }
+
+      const rotated = await rotateManagedAccount(pool, config, {
+        accountId,
+        actorId: session.id,
+        requestId,
+        sourceIp: req.ip ?? null,
+        trigger: 'manual',
+      })
+      if (rotated.status !== 200) {
+        const code = rotated.status === 404 ? 'NOT_FOUND' : rotated.status === 409 ? 'CONFLICT' : 'INVALID_REQUEST'
+        res.status(rotated.status).json(errorBody(code, rotated.message, requestId))
+        return
+      }
+
+      const refreshed = await pool.query<AccountRow>(
+        `SELECT ${accountSelect}
+           FROM accounts
+           JOIN safes ON safes.id = accounts.safe_id
+           JOIN target_servers ON target_servers.id = accounts.target_id
+           JOIN platforms ON platforms.id = target_servers.platform_id
+          WHERE accounts.id = $1`,
+        [accountId],
+      )
+      const account = refreshed.rows[0]
+      if (!account) {
+        res.status(404).json(errorBody('NOT_FOUND', 'Unknown account.', requestId))
+        return
+      }
+
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(200).json({
+        data: {
+          account: publicAccount(account),
+          message: 'The account password was changed.',
+        },
+      })
+    } catch {
+      if (!res.headersSent) {
+        res.status(503).json(errorBody('UNAVAILABLE', 'Service unavailable', requestId))
+      }
+    }
+  })
+
   router.patch('/:id', async (req, res) => {
     const requestId = res.locals.requestId as string
     const accountId = req.params.id
@@ -449,9 +544,14 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
           [accountId],
         )
         const existing = current.rows[0]
-        if (!existing || existing.status === 'archived') {
+        if (!existing) {
           await client.query('ROLLBACK')
           res.status(404).json(errorBody('NOT_FOUND', 'Unknown account.', requestId))
+          return
+        }
+        if (existing.status === 'archived' && parsed.data.status !== 'active') {
+          await client.query('ROLLBACK')
+          res.status(400).json(errorBody('INVALID_REQUEST', 'Unarchive the account to restore it.', requestId))
           return
         }
 
@@ -472,11 +572,13 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
           [accountId],
         )
         const action =
-          parsed.data.status === 'archived'
-            ? 'account.archive'
-            : parsed.data.status === 'disabled'
-              ? 'account.disable'
-              : 'account.enable'
+          existing.status === 'archived' && parsed.data.status === 'active'
+            ? 'account.unarchive'
+            : parsed.data.status === 'archived'
+              ? 'account.archive'
+              : parsed.data.status === 'disabled'
+                ? 'account.disable'
+                : 'account.enable'
         await writeAuditEvent(client, {
           actorId: session.id,
           actorType: 'user',
@@ -499,6 +601,12 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
         res.status(200).json({ data: publicAccount(account) })
       } catch (error) {
         await client.query('ROLLBACK')
+        if (typeof error === 'object' && error && 'code' in error && error.code === '23505') {
+          res.status(409).json(
+            errorBody('CONFLICT', 'That username is already enrolled on this target.', requestId),
+          )
+          return
+        }
         throw error
       } finally {
         client.release()
@@ -521,7 +629,7 @@ export function createAccountRouter(pool: Pool, config: AppConfig): Router {
 
     try {
       const session = await requireSession(pool, config, req, res, { requireCsrf: true })
-      if (!session) {
+      if (!session || !requireAdministrator(session, res)) {
         return
       }
 

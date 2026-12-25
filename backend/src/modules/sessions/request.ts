@@ -4,6 +4,7 @@ import type { AppConfig } from '../../config/env.js'
 import { targetRegistrationError } from '../../security/targetAllowlist.js'
 import { createOpaqueToken, digestToken } from '../../security/tokens.js'
 import { writeAuditEvent } from '../audit/write.js'
+import { rotateManagedAccount } from '../accounts/rotate.js'
 
 const MAX_ACTIVE_SESSIONS = 5
 
@@ -175,19 +176,44 @@ export async function requestPrivilegedSession(
     return { status: 409, message: 'Too many privileged sessions are already open.' }
   }
 
+  const leaseClient = await pool.connect()
+  let leaseId: string | null = null
+  try {
+    await leaseClient.query('BEGIN')
+    leaseId = await acquireSessionLease(leaseClient, account.id, input.actorId)
+    if (!leaseId) {
+      await leaseClient.query('ROLLBACK')
+      return { status: 409, message: 'This account is already being used by another operation.' }
+    }
+    await leaseClient.query('COMMIT')
+  } catch (error) {
+    await leaseClient.query('ROLLBACK')
+    throw error
+  } finally {
+    leaseClient.release()
+  }
+
+  const rotated = await rotateManagedAccount(pool, config, {
+    accountId: account.id,
+    actorId: input.actorId,
+    requestId: input.requestId,
+    sourceIp: input.sourceIp,
+    trigger: 'manual',
+    leaseAlreadyHeld: true,
+  })
+  if (rotated.status !== 200) {
+    await pool.query(`DELETE FROM account_leases WHERE account_id = $1 AND lease_id = $2`, [account.id, leaseId])
+    return rotated
+  }
+
   const ticket = createOpaqueToken()
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
-    const leaseId = await acquireSessionLease(client, account.id, input.actorId)
-    if (!leaseId) {
-      await client.query('ROLLBACK')
-      return { status: 409, message: 'This account is already being used by another operation.' }
-    }
 
     const created = await client.query<{ id: string }>(
       `INSERT INTO sessions (account_id, user_id, protocol, status, rotate_after_use, lease_id)
-       VALUES ($1, $2, $3, 'requested', FALSE, $4)
+       VALUES ($1, $2, $3, 'requested', TRUE, $4)
        RETURNING id`,
       [account.id, input.actorId, account.protocol, leaseId],
     )
@@ -226,6 +252,7 @@ export async function requestPrivilegedSession(
     }
   } catch (error) {
     await client.query('ROLLBACK')
+    await pool.query(`DELETE FROM account_leases WHERE account_id = $1 AND lease_id = $2`, [account.id, leaseId])
     throw error
   } finally {
     client.release()

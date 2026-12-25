@@ -658,7 +658,7 @@ export function createSafeRouter(pool: Pool, config: AppConfig): Router {
 
     try {
       const session = await requireSession(pool, config, req, res, { requireCsrf: true })
-      if (!session) {
+      if (!session || !requireAdministrator(session, res)) {
         return
       }
 

@@ -510,8 +510,9 @@ export type AssignableTarget = {
   platformName: string
 }
 
-export async function fetchAccounts(page = 1): Promise<AccountPage> {
-  const response = await apiFetch(`/api/v1/accounts?page=${page}`)
+export async function fetchAccounts(page = 1, archived = false): Promise<AccountPage> {
+  const query = archived ? `page=${page}&archived=1` : `page=${page}`
+  const response = await apiFetch(`/api/v1/accounts?${query}`)
   if (!response.ok) {
     throw new Error(await readError(response, 'Unable to load accounts.'))
   }
@@ -573,6 +574,23 @@ export async function verifyAccount(csrfToken: string, accountId: string): Promi
     throw new Error(await readError(response, 'Unable to verify the account.'))
   }
   const body = (await response.json()) as { data: VerifyAccountResponse }
+  return body.data
+}
+
+export async function rotateAccount(
+  csrfToken: string,
+  accountId: string,
+): Promise<{ account: ManagedAccount; message: string }> {
+  const response = await apiFetch(`/api/v1/accounts/${accountId}/rotate`, {
+    method: 'POST',
+    headers: {
+      'X-CSRF-Token': csrfToken,
+    },
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to change the account password.'))
+  }
+  const body = (await response.json()) as { data: { account: ManagedAccount; message: string } }
   return body.data
 }
 

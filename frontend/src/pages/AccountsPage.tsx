@@ -10,6 +10,7 @@ import {
   fetchAccountTargets,
   fetchAccounts,
   requestSession,
+  rotateAccount,
   updateAccount,
   verifyAccount,
   type AssignableSafe,
@@ -53,7 +54,7 @@ export function AccountsPage() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(5)
   const [total, setTotal] = useState(0)
-  const [tab, setTab] = useState<'view' | 'add'>('view')
+  const [tab, setTab] = useState<'view' | 'add' | 'archived'>('view')
   const [safeId, setSafeId] = useState('')
   const [targetId, setTargetId] = useState('')
   const [username, setUsername] = useState('')
@@ -64,6 +65,7 @@ export function AccountsPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [verifyingId, setVerifyingId] = useState<string | null>(null)
+  const [rotatingId, setRotatingId] = useState<string | null>(null)
   const [connectingId, setConnectingId] = useState<string | null>(null)
 
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
@@ -85,7 +87,7 @@ export function AccountsPage() {
   }
 
   async function reload(nextPage = page) {
-    const nextAccounts = await fetchAccounts(nextPage)
+    const nextAccounts = await fetchAccounts(nextPage, tab === 'archived')
     setAccounts(nextAccounts.items)
     setPage(nextAccounts.page)
     setPageSize(nextAccounts.pageSize)
@@ -117,14 +119,19 @@ export function AccountsPage() {
   }, [])
 
   useEffect(() => {
-    reload()
+    if (tab === 'add') {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    reload(1)
       .catch((caught: unknown) => {
         setError(caught instanceof Error ? caught.message : 'Unable to load accounts.')
       })
       .finally(() => {
         setLoading(false)
       })
-  }, [])
+  }, [tab])
 
   async function handleSafeChange(nextSafeId: string) {
     setSafeId(nextSafeId)
@@ -190,6 +197,32 @@ export function AccountsPage() {
     }
   }
 
+  async function handleRotate(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    if (
+      !window.confirm(
+        `Change the password for ${account.username}? A new random password will be stored and never shown. Accounts that share this username on the same server will be updated together.`,
+      )
+    ) {
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setRotatingId(account.id)
+    try {
+      const rotated = await rotateAccount(user.csrfToken, account.id)
+      setNotice(rotated.message)
+      await reload()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to change the account password.')
+      await reload().catch(() => undefined)
+    } finally {
+      setRotatingId(null)
+    }
+  }
+
   async function handleConnect(account: ManagedAccount) {
     if (!user) {
       return
@@ -204,6 +237,7 @@ export function AccountsPage() {
       })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to start the session.')
+      await reload().catch(() => undefined)
     } finally {
       setConnectingId(null)
     }
@@ -230,14 +264,18 @@ export function AccountsPage() {
     if (!user) {
       return
     }
-    if (status === 'archived' && !window.confirm(`Archive ${account.username}? The account will leave this list.`)) {
+    if (status === 'archived' && !window.confirm(`Archive ${account.username}? The account will move to Archived.`)) {
       return
     }
     setError(null)
+    setNotice(null)
     try {
       await updateAccount(user.csrfToken, account.id, status)
-      const nextPage = status === 'archived' && accounts.length === 1 && page > 1 ? page - 1 : page
+      const nextPage = (status === 'archived' || account.status === 'archived') && accounts.length === 1 && page > 1 ? page - 1 : page
       await reload(nextPage)
+      if (account.status === 'archived' && status === 'active') {
+        setNotice('The account was restored.')
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to update the account.')
     }
@@ -281,6 +319,17 @@ export function AccountsPage() {
               }`}
             >
               Add account
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'archived'}
+              onClick={() => setTab('archived')}
+              className={`rounded-md px-4 py-2 text-sm font-medium ${
+                tab === 'archived' ? 'bg-brand text-white' : 'border border-line bg-panel text-ink hover:bg-slate-100'
+              }`}
+            >
+              Archived
             </button>
           </div>
         ) : null}
@@ -409,34 +458,55 @@ export function AccountsPage() {
                   <td className="px-4 py-4">
                     <ActionMenu
                       label={`Actions for ${account.username}`}
-                      items={[
-                        {
-                          label: verifyingId === account.id ? 'Verifying...' : 'Verify',
-                          disabled: account.status !== 'active' || verifyingId === account.id,
-                          onSelect: () => {
-                            void handleVerify(account)
-                          },
-                        },
-                        {
-                          label: account.status === 'active' ? 'Disable' : 'Enable',
-                          onSelect: () => {
-                            void handleStatusChange(account, account.status === 'active' ? 'disabled' : 'active')
-                          },
-                        },
-                        {
-                          label: 'Archive',
-                          onSelect: () => {
-                            void handleStatusChange(account, 'archived')
-                          },
-                        },
-                        {
-                          label: 'Delete',
-                          danger: true,
-                          onSelect: () => {
-                            void handleDelete(account)
-                          },
-                        },
-                      ]}
+                      items={
+                        tab === 'archived'
+                          ? [
+                              {
+                                label: 'Unarchive',
+                                onSelect: () => {
+                                  void handleStatusChange(account, 'active')
+                                },
+                              },
+                            ]
+                          : [
+                              {
+                                label: verifyingId === account.id ? 'Verifying...' : 'Verify',
+                                disabled: account.status !== 'active' || verifyingId === account.id || rotatingId === account.id,
+                                onSelect: () => {
+                                  void handleVerify(account)
+                                },
+                              },
+                              {
+                                label: rotatingId === account.id ? 'Changing password...' : 'Change password',
+                                disabled:
+                                  account.status !== 'active' ||
+                                  verifyingId === account.id ||
+                                  rotatingId === account.id,
+                                onSelect: () => {
+                                  void handleRotate(account)
+                                },
+                              },
+                              {
+                                label: account.status === 'active' ? 'Disable' : 'Enable',
+                                onSelect: () => {
+                                  void handleStatusChange(account, account.status === 'active' ? 'disabled' : 'active')
+                                },
+                              },
+                              {
+                                label: 'Archive',
+                                onSelect: () => {
+                                  void handleStatusChange(account, 'archived')
+                                },
+                              },
+                              {
+                                label: 'Delete',
+                                danger: true,
+                                onSelect: () => {
+                                  void handleDelete(account)
+                                },
+                              },
+                            ]
+                      }
                     />
                   </td>
                 </tr>
@@ -444,7 +514,11 @@ export function AccountsPage() {
             </tbody>
           </table>
           {loading ? <p className="px-4 py-4 text-sm text-muted">Loading accounts...</p> : null}
-          {!loading && accounts.length === 0 ? <p className="px-4 py-4 text-sm text-muted">No accounts enrolled.</p> : null}
+          {!loading && accounts.length === 0 ? (
+            <p className="px-4 py-4 text-sm text-muted">
+              {tab === 'archived' ? 'No archived accounts.' : 'No accounts enrolled.'}
+            </p>
+          ) : null}
           <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3">
             <p className="text-sm text-muted">
               Page {page} of {pageCount}
@@ -487,26 +561,12 @@ export function AccountsPage() {
             const ready = canStartSession(account)
             return (
               <article key={account.id} className="rounded-2xl border border-line bg-white p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="truncate text-lg font-semibold">{account.username}</h3>
-                    <p className="mt-1 text-sm text-muted">
-                      {account.platformName} · {account.targetName}
-                    </p>
-                    <p className="mt-1 text-sm text-muted">{account.safeName}</p>
-                  </div>
-                  <ActionMenu
-                    label={`Actions for ${account.username}`}
-                    items={[
-                      {
-                        label: 'Delete',
-                        danger: true,
-                        onSelect: () => {
-                          void handleDelete(account)
-                        },
-                      },
-                    ]}
-                  />
+                <div className="min-w-0">
+                  <h3 className="truncate text-lg font-semibold">{account.username}</h3>
+                  <p className="mt-1 text-sm text-muted">
+                    {account.platformName} · {account.targetName}
+                  </p>
+                  <p className="mt-1 text-sm text-muted">{account.safeName}</p>
                 </div>
                 <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap gap-2">
@@ -522,16 +582,28 @@ export function AccountsPage() {
                     </span>
                   </div>
                   {account.canConnect && (account.protocol === 'SSH' || account.protocol === 'RDP') ? (
-                    <button
-                      type="button"
-                      disabled={!ready || connectingId === account.id}
-                      onClick={() => {
-                        void handleConnect(account)
-                      }}
-                      className="inline-flex w-full items-center justify-center rounded-xl bg-brand px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-                    >
-                      {connectingId === account.id ? 'Connecting...' : 'Connect'}
-                    </button>
+                    <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+                      <button
+                        type="button"
+                        disabled={account.status !== 'active' || verifyingId === account.id || connectingId === account.id}
+                        onClick={() => {
+                          void handleVerify(account)
+                        }}
+                        className="inline-flex w-full items-center justify-center rounded-xl border border-line bg-white px-4 py-2.5 text-sm font-medium text-ink hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                      >
+                        {verifyingId === account.id ? 'Verifying...' : 'Verify'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!ready || connectingId === account.id || verifyingId === account.id}
+                        onClick={() => {
+                          void handleConnect(account)
+                        }}
+                        className="inline-flex w-full items-center justify-center rounded-xl bg-brand px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                      >
+                        {connectingId === account.id ? 'Connecting...' : 'Connect'}
+                      </button>
+                    </div>
                   ) : (
                     <p className="text-sm text-muted">Connect is not available for this account.</p>
                   )}

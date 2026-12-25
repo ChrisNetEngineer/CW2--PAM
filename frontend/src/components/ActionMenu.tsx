@@ -21,7 +21,7 @@ export function ActionMenu({ label, items }: { label: string; items: ActionMenuI
       return
     }
     const rect = button.getBoundingClientRect()
-    const menuWidth = 168
+    const menuWidth = 196
     const left = Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8)
     setPosition({
       top: rect.bottom + 6,
@@ -101,7 +101,7 @@ export function ActionMenu({ label, items }: { label: string; items: ActionMenuI
               ref={menuRef}
               id={menuId}
               role="menu"
-              className="fixed z-50 min-w-40 rounded-xl border border-line/80 bg-panel p-1 shadow-[0_8px_24px_rgba(27,36,48,0.12)]"
+              className="fixed z-50 min-w-48 rounded-xl border border-line/80 bg-panel p-1 shadow-[0_8px_24px_rgba(27,36,48,0.12)]"
               style={{ top: position.top, left: position.left }}
             >
               {items.map((item) => (

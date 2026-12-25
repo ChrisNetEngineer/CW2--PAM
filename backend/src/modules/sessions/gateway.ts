@@ -9,6 +9,7 @@ import type { AppConfig } from '../../config/env.js'
 import { decryptCredential } from '../../security/vault.js'
 import { digestToken } from '../../security/tokens.js'
 import { writeAuditEvent } from '../audit/write.js'
+import { rotateManagedAccount } from '../accounts/rotate.js'
 import { loadSession } from '../auth/session.js'
 import { flushSessionInput, noteSessionInput, rdpKeyText, type KeyState } from './inputLog.js'
 
@@ -265,7 +266,11 @@ async function handleAuthenticatedSocket(
 ): Promise<void> {
   const requestId = randomUUID()
   if (ticket.protocol === 'RDP') {
-    await handleRdpSocket(pool, config, socket, ticket, actorId, sourceIp)
+    try {
+      await handleRdpSocket(pool, config, socket, ticket, actorId, sourceIp)
+    } catch {
+      socket.close(1011)
+    }
     return
   }
 
@@ -429,6 +434,20 @@ async function handleAuthenticatedSocket(
     throw error
   } finally {
     client.release()
+  }
+
+  await rotateManagedAccount(pool, config, {
+    accountId: ticket.account_id,
+    actorId,
+    requestId,
+    sourceIp,
+    trigger: 'post_session',
+    sessionId: ticket.session_id,
+    leaseAlreadyHeld: true,
+  }).catch(() => undefined)
+
+  if (finished) {
+    return
   }
 
   send(socket, { type: 'state', status: 'active' })
@@ -668,6 +687,20 @@ async function handleRdpSocket(
     throw error
   } finally {
     client.release()
+  }
+
+  await rotateManagedAccount(pool, config, {
+    accountId: ticket.account_id,
+    actorId,
+    requestId,
+    sourceIp,
+    trigger: 'post_session',
+    sessionId: ticket.session_id,
+    leaseAlreadyHeld: true,
+  }).catch(() => undefined)
+
+  if (finished || !desktop) {
+    return
   }
 
   send(socket, { type: 'desktop', width: desktop.width, height: desktop.height })

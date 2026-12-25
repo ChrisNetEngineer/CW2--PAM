@@ -24,25 +24,35 @@ export function BarChart({
       {total === 0 ? (
         <p className="mt-4 text-sm text-muted">{emptyLabel}</p>
       ) : (
-        <div className="mt-2 flex min-h-0 flex-1 items-stretch gap-1.5 sm:gap-2" role="img" aria-label={title}>
-          {bars.map((bar) => {
-            const height = max === 0 ? 0 : Math.max(bar.value === 0 ? 0 : 8, Math.round((bar.value / max) * 100))
-            return (
-              <div key={bar.key} className="flex min-h-0 min-w-0 flex-1 flex-col items-center">
-                <p className="shrink-0 text-xs font-medium text-ink">{bar.value}</p>
-                <div className="mt-1 flex min-h-0 w-full flex-1 items-end justify-center">
-                  <div
-                    className="w-full max-w-8 rounded-t-md"
-                    style={{ height: `${height}%`, backgroundColor: bar.value === 0 ? '#e6ebf0' : color }}
-                    title={`${bar.label}: ${bar.value}`}
-                  />
+        <div className="mt-3 flex min-h-0 flex-1 flex-col" role="img" aria-label={title}>
+          <div className="flex min-h-0 flex-1 items-end gap-2 border-b border-line sm:gap-3">
+            {bars.map((bar) => {
+              const height = max === 0 ? 0 : Math.max(bar.value === 0 ? 0 : 6, Math.round((bar.value / max) * 100))
+              return (
+                <div key={bar.key} className="flex h-full min-w-0 flex-1 flex-col items-center">
+                  <p className="shrink-0 text-xs font-medium text-ink">{bar.value}</p>
+                  <div className="mt-1 flex min-h-0 w-full flex-1 items-end justify-center">
+                    <div
+                      className="w-full max-w-9 rounded-t-md"
+                      style={{
+                        height: `${height}%`,
+                        minHeight: bar.value === 0 ? 0 : 6,
+                        backgroundColor: color,
+                      }}
+                      title={`${bar.label}: ${bar.value}`}
+                    />
+                  </div>
                 </div>
-                <p className="mt-1 w-full truncate text-center text-[11px] text-muted sm:text-xs" title={bar.label}>
-                  {bar.label}
-                </p>
-              </div>
-            )
-          })}
+              )
+            })}
+          </div>
+          <div className="mt-1.5 flex gap-2 sm:gap-3">
+            {bars.map((bar) => (
+              <p key={bar.key} className="min-w-0 flex-1 truncate text-center text-[11px] text-muted sm:text-xs" title={bar.label}>
+                {bar.label}
+              </p>
+            ))}
+          </div>
         </div>
       )}
     </article>
