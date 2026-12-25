@@ -7,6 +7,7 @@ import { targetRegistrationError } from '../../security/targetAllowlist.js'
 import { decryptCredential } from '../../security/vault.js'
 import { writeAuditEvent } from '../audit/write.js'
 import { recordHostIdentityOnFirstSuccess } from '../targets/hostIdentity.js'
+import { recoverAccountIfNeeded } from './recover.js'
 
 export type VerifyAccountResult = {
   outcome: SshVerifyOutcome
@@ -94,12 +95,41 @@ export async function verifyManagedAccount(
         AND accounts.status <> 'archived'`,
     [input.accountId],
   )
-  const account = loaded.rows[0]
+  let account = loaded.rows[0]
   if (!account) {
     return { status: 404, message: 'Unknown account.' }
   }
   if (account.status !== 'active') {
     return { status: 400, message: 'Only an active account can be verified.' }
+  }
+  const recovered = await recoverAccountIfNeeded(pool, config, {
+    accountId: account.id,
+    actorId: input.actorId,
+    requestId: input.requestId,
+    sourceIp: input.sourceIp,
+  })
+  if (recovered && recovered.status !== 200) {
+    return recovered
+  }
+  if (recovered) {
+    const refreshed = await pool.query<VerifyRow>(
+      `SELECT accounts.id, accounts.username, accounts.status, accounts.credential_state, accounts.safe_id,
+              accounts.target_id, target_servers.address, target_servers.port, target_servers.protocol,
+              target_servers.enabled AS target_enabled, target_servers.host_identity, platforms.adapter_key,
+              credentials.id AS credential_id, credentials.version, credentials.key_id,
+              credentials.ciphertext, credentials.nonce, credentials.auth_tag
+         FROM accounts
+         JOIN target_servers ON target_servers.id = accounts.target_id
+         JOIN platforms ON platforms.id = target_servers.platform_id
+         LEFT JOIN credentials ON credentials.id = accounts.current_credential_id
+        WHERE accounts.id = $1
+          AND accounts.status <> 'archived'`,
+      [input.accountId],
+    )
+    account = refreshed.rows[0]
+    if (!account) {
+      return { status: 404, message: 'Unknown account.' }
+    }
   }
   if (!account.target_enabled) {
     return { status: 400, message: 'The target is disabled.' }

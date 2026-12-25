@@ -6,9 +6,11 @@ import { z } from 'zod'
 import { openDebianSshShell, SshShellError, type SshShell } from '../../adapters/debianSshSession.js'
 import { openDebianXrdpDesktop, XrdpDesktopError, type XrdpDesktop } from '../../adapters/debianXrdpSession.js'
 import type { AppConfig } from '../../config/env.js'
+import { accountAccessOpenSql } from '../../security/accessWindow.js'
 import { decryptCredential } from '../../security/vault.js'
 import { digestToken } from '../../security/tokens.js'
 import { writeAuditEvent } from '../audit/write.js'
+import { recoverAccountIfNeeded } from '../accounts/recover.js'
 import { rotateManagedAccount } from '../accounts/rotate.js'
 import { loadSession } from '../auth/session.js'
 import { flushSessionInput, noteSessionInput, rdpKeyText, type KeyState } from './inputLog.js'
@@ -107,6 +109,8 @@ type TicketRow = {
   nonce: Buffer
   auth_tag: Buffer
   lease_id: string | null
+  rotate_after_use: boolean
+  access_open: boolean
 }
 
 type TerminateActor = {
@@ -316,7 +320,16 @@ async function handleAuthenticatedSocket(
       requestId,
       sourceIp,
       ...(terminator ? { terminator } : {}),
-    }).catch(() => undefined)
+    })
+      .then(async () => {
+        await recoverAccountIfNeeded(pool, config, {
+          accountId: ticket.account_id,
+          actorId,
+          requestId,
+          sourceIp,
+        })
+      })
+      .catch(() => undefined)
   }
 
   liveSessions.set(ticket.session_id, {
@@ -436,15 +449,25 @@ async function handleAuthenticatedSocket(
     client.release()
   }
 
-  await rotateManagedAccount(pool, config, {
-    accountId: ticket.account_id,
-    actorId,
-    requestId,
-    sourceIp,
-    trigger: 'post_session',
-    sessionId: ticket.session_id,
-    leaseAlreadyHeld: true,
-  }).catch(() => undefined)
+  if (ticket.rotate_after_use) {
+    const sshRotated = await rotateManagedAccount(pool, config, {
+      accountId: ticket.account_id,
+      actorId,
+      requestId,
+      sourceIp,
+      trigger: 'post_session',
+      sessionId: ticket.session_id,
+      leaseAlreadyHeld: true,
+    }).catch(() => ({ status: 409 as const, message: 'The target password could not be changed.' }))
+    if (sshRotated.status !== 200) {
+      await recoverAccountIfNeeded(pool, config, {
+        accountId: ticket.account_id,
+        actorId,
+        requestId,
+        sourceIp,
+      }).catch(() => undefined)
+    }
+  }
 
   if (finished) {
     return
@@ -556,7 +579,16 @@ async function handleRdpSocket(
       requestId,
       sourceIp,
       ...(terminator ? { terminator } : {}),
-    }).catch(() => undefined)
+    })
+      .then(async () => {
+        await recoverAccountIfNeeded(pool, config, {
+          accountId: ticket.account_id,
+          actorId,
+          requestId,
+          sourceIp,
+        })
+      })
+      .catch(() => undefined)
   }
 
   liveSessions.set(ticket.session_id, {
@@ -689,15 +721,25 @@ async function handleRdpSocket(
     client.release()
   }
 
-  await rotateManagedAccount(pool, config, {
-    accountId: ticket.account_id,
-    actorId,
-    requestId,
-    sourceIp,
-    trigger: 'post_session',
-    sessionId: ticket.session_id,
-    leaseAlreadyHeld: true,
-  }).catch(() => undefined)
+  if (ticket.rotate_after_use) {
+    const xrdpRotated = await rotateManagedAccount(pool, config, {
+      accountId: ticket.account_id,
+      actorId,
+      requestId,
+      sourceIp,
+      trigger: 'post_session',
+      sessionId: ticket.session_id,
+      leaseAlreadyHeld: true,
+    }).catch(() => ({ status: 409 as const, message: 'The target password could not be changed.' }))
+    if (xrdpRotated.status !== 200) {
+      await recoverAccountIfNeeded(pool, config, {
+        accountId: ticket.account_id,
+        actorId,
+        requestId,
+        sourceIp,
+      }).catch(() => undefined)
+    }
+  }
 
   if (finished || !desktop) {
     return
@@ -881,6 +923,8 @@ async function consumeTicket(
     const loaded = await client.query<TicketRow>(
       `SELECT sessions.id AS session_id, accounts.id AS account_id, accounts.safe_id, accounts.username,
               target_servers.address, target_servers.port, sessions.protocol, target_servers.host_identity, sessions.lease_id,
+              sessions.rotate_after_use,
+              ${accountAccessOpenSql} AS access_open,
               credentials.version AS credential_version, credentials.key_id, credentials.ciphertext,
               credentials.nonce, credentials.auth_tag
          FROM sessions
@@ -898,6 +942,22 @@ async function consumeTicket(
     if (!consumed) {
       await client.query('ROLLBACK')
       send(socket, { type: 'error', code: 'SESSION_UNAVAILABLE', message: 'The privileged session is no longer available.' })
+      socket.close(1008)
+      return
+    }
+    if (!consumed.access_open) {
+      await client.query('ROLLBACK')
+      await failSession(pool, {
+        sessionId,
+        accountId: consumed.account_id,
+        actorId,
+        safeId: consumed.safe_id,
+        leaseId: consumed.lease_id,
+        reasonCode: 'OUTSIDE_ACCESS_WINDOW',
+        requestId: randomUUID(),
+        sourceIp,
+      })
+      send(socket, { type: 'error', code: 'OUTSIDE_ACCESS_WINDOW', message: 'This account can only be used during its allowed hours.' })
       socket.close(1008)
       return
     }

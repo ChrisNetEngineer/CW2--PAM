@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
 import type { AppConfig } from '../../config/env.js'
+import { accessWindowMessage, accountAccessOpenSql, formatAccessTime } from '../../security/accessWindow.js'
 import { targetRegistrationError } from '../../security/targetAllowlist.js'
 import { createOpaqueToken, digestToken } from '../../security/tokens.js'
 import { writeAuditEvent } from '../audit/write.js'
+import { recoverAccountIfNeeded } from '../accounts/recover.js'
 import { rotateManagedAccount } from '../accounts/rotate.js'
+import { loadPasswordPolicy } from '../../security/passwordPolicy.js'
 
 const MAX_ACTIVE_SESSIONS = 5
 
@@ -23,6 +26,10 @@ type RequestRow = {
   host_identity: string | null
   adapter_key: string
   can_connect: boolean
+  purpose: string
+  access_open: boolean
+  access_start: string | Date | null
+  access_end: string | Date | null
 }
 
 export type RequestedPrivilegedSession = {
@@ -103,7 +110,9 @@ export async function requestPrivilegedSession(
             accounts.safe_id, safes.name AS safe_name, target_servers.name AS target_name,
             target_servers.address, target_servers.port, target_servers.protocol,
             target_servers.enabled AS target_enabled, target_servers.host_identity,
-            platforms.adapter_key,
+            platforms.adapter_key, accounts.purpose,
+            accounts.access_start, accounts.access_end,
+            ${accountAccessOpenSql} AS access_open,
             (
               NOT $2::boolean
               AND (
@@ -137,13 +146,63 @@ export async function requestPrivilegedSession(
   if (!account.can_connect) {
     return { status: 403, message: 'Connect permission is required for this safe.' }
   }
+  if (!account.access_open) {
+    const denied = await pool.connect()
+    try {
+      await denied.query('BEGIN')
+      await writeAuditEvent(denied, {
+        actorId: input.actorId,
+        actorType: 'user',
+        action: 'session.requested',
+        outcome: 'denied',
+        requestId: input.requestId,
+        sourceIp: input.sourceIp,
+        reasonCode: 'OUTSIDE_ACCESS_WINDOW',
+        safeId: account.safe_id,
+        accountId: account.id,
+      })
+      await denied.query('COMMIT')
+    } catch (error) {
+      await denied.query('ROLLBACK')
+      throw error
+    } finally {
+      denied.release()
+    }
+    return {
+      status: 403,
+      message: accessWindowMessage(formatAccessTime(account.access_start), formatAccessTime(account.access_end)),
+    }
+  }
   if (account.status !== 'active' || !account.target_enabled) {
     return { status: 400, message: 'Only an active account on an enabled target can be connected.' }
+  }
+  if (account.purpose === 'reconcile') {
+    return { status: 403, message: 'A reconciliation account cannot be used to open a session.' }
   }
   const sshAccount = account.adapter_key === 'debian_ssh' && account.protocol === 'SSH'
   const xrdpAccount = account.adapter_key === 'debian_xrdp' && account.protocol === 'RDP'
   if (!sshAccount && !xrdpAccount) {
     return { status: 400, message: 'Browser connect is available for Debian SSH and Debian XRDP accounts.' }
+  }
+  const recovered = await recoverAccountIfNeeded(pool, config, {
+    accountId: account.id,
+    actorId: input.actorId,
+    requestId: input.requestId,
+    sourceIp: input.sourceIp,
+  })
+  if (recovered && recovered.status !== 200) {
+    return { status: recovered.status === 404 ? 404 : recovered.status === 409 ? 409 : 400, message: recovered.message }
+  }
+  if (recovered) {
+    const refreshed = await pool.query<{ credential_state: string; host_identity: string | null }>(
+      `SELECT accounts.credential_state, target_servers.host_identity
+         FROM accounts
+         JOIN target_servers ON target_servers.id = accounts.target_id
+        WHERE accounts.id = $1`,
+      [account.id],
+    )
+    account.credential_state = refreshed.rows[0]?.credential_state ?? account.credential_state
+    account.host_identity = refreshed.rows[0]?.host_identity ?? account.host_identity
   }
   if (account.credential_state !== 'verified') {
     return { status: 400, message: 'Verify the stored password before connecting.' }
@@ -193,17 +252,26 @@ export async function requestPrivilegedSession(
     leaseClient.release()
   }
 
-  const rotated = await rotateManagedAccount(pool, config, {
-    accountId: account.id,
-    actorId: input.actorId,
-    requestId: input.requestId,
-    sourceIp: input.sourceIp,
-    trigger: 'manual',
-    leaseAlreadyHeld: true,
-  })
-  if (rotated.status !== 200) {
-    await pool.query(`DELETE FROM account_leases WHERE account_id = $1 AND lease_id = $2`, [account.id, leaseId])
-    return rotated
+  const policy = await loadPasswordPolicy(pool)
+  if (policy.rotateOnConnect) {
+    const rotated = await rotateManagedAccount(pool, config, {
+      accountId: account.id,
+      actorId: input.actorId,
+      requestId: input.requestId,
+      sourceIp: input.sourceIp,
+      trigger: 'manual',
+      leaseAlreadyHeld: true,
+    })
+    if (rotated.status !== 200) {
+      await pool.query(`DELETE FROM account_leases WHERE account_id = $1 AND lease_id = $2`, [account.id, leaseId])
+      await recoverAccountIfNeeded(pool, config, {
+        accountId: account.id,
+        actorId: input.actorId,
+        requestId: input.requestId,
+        sourceIp: input.sourceIp,
+      }).catch(() => undefined)
+      return rotated
+    }
   }
 
   const ticket = createOpaqueToken()
@@ -213,9 +281,9 @@ export async function requestPrivilegedSession(
 
     const created = await client.query<{ id: string }>(
       `INSERT INTO sessions (account_id, user_id, protocol, status, rotate_after_use, lease_id)
-       VALUES ($1, $2, $3, 'requested', TRUE, $4)
+       VALUES ($1, $2, $3, 'requested', $5, $4)
        RETURNING id`,
-      [account.id, input.actorId, account.protocol, leaseId],
+      [account.id, input.actorId, account.protocol, leaseId, policy.rotateAfterSession],
     )
     const sessionId = created.rows[0]?.id
     if (!sessionId) {

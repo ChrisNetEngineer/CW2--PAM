@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from 'react-router'
 import { BrandLockup } from '@/components/BrandLockup'
 import { useAuth } from '@/features/auth/AuthProvider'
 
-type NavIconName = 'dashboard' | 'accounts' | 'safes' | 'targets' | 'users' | 'sessions' | 'audit'
+type NavIconName = 'dashboard' | 'accounts' | 'safes' | 'targets' | 'users' | 'policy' | 'sessions' | 'audit'
 
 type NavItem = {
   to: string
@@ -24,6 +24,7 @@ const adminNav: NavGroup[] = [
       { to: '/accounts', label: 'Accounts', icon: 'accounts' },
       { to: '/safes', label: 'Safes', icon: 'safes' },
       { to: '/targets', label: 'Targets', icon: 'targets' },
+      { to: '/password-policy', label: 'Password policy', icon: 'policy' },
     ],
   },
   {
@@ -69,6 +70,13 @@ function NavIcon({ name }: { name: NavIconName }) {
         <rect x="3.5" y="5" width="17" height="11.5" rx="1.8" />
         <path d="M8 19.5h8" />
         <path d="M12 16.5v3" />
+      </>
+    ),
+    policy: (
+      <>
+        <rect x="5" y="11" width="14" height="9" rx="1.8" />
+        <path d="M8 11V8.2a4 4 0 0 1 8 0V11" />
+        <path d="M12 14.2v2.4" />
       </>
     ),
     users: (

@@ -13,6 +13,7 @@ import { createDashboardRouter } from './modules/dashboard/routes.js'
 import { createRoleRouter } from './modules/roles/routes.js'
 import { createSafeRouter } from './modules/safes/routes.js'
 import { createSessionRouter } from './modules/sessions/routes.js'
+import { createPasswordPolicyRouter } from './modules/policy/routes.js'
 import { createPlatformRouter, createTargetRouter } from './modules/targets/routes.js'
 import { createUserRouter } from './modules/users/routes.js'
 
@@ -60,6 +61,7 @@ export function createApp(pool: Pool, config: AppConfig) {
   app.use('/api/v1/safes', createSafeRouter(pool, config))
   app.use('/api/v1/platforms', createPlatformRouter(pool, config))
   app.use('/api/v1/targets', createTargetRouter(pool, config))
+  app.use('/api/v1/password-policy', createPasswordPolicyRouter(pool, config))
   app.use('/api/v1/accounts', createAccountRouter(pool, config))
   app.use('/api/v1/sessions', createSessionRouter(pool, config))
   app.use('/api/v1/audit', createAuditRouter(pool, config))

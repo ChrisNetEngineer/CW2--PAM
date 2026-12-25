@@ -489,9 +489,15 @@ export type ManagedAccount = {
   targetName: string
   platformName: string
   protocol: 'SSH' | 'RDP'
+  purpose: 'managed' | 'reconcile'
   lastVerifiedAt: string | null
   lastRotatedAt: string | null
+  accessStart: string | null
+  accessEnd: string | null
+  accessOpen: boolean
   canConnect?: boolean
+  canShowPassword?: boolean
+  canReconcile?: boolean
 }
 
 export type AccountPage = {
@@ -540,7 +546,7 @@ export async function fetchAccountTargets(safeId: string): Promise<AssignableTar
 
 export async function createAccount(
   csrfToken: string,
-  input: { safeId: string; targetId: string; username: string; password: string },
+  input: { safeId: string; targetId: string; username: string; password: string; purpose?: 'managed' | 'reconcile' },
 ): Promise<ManagedAccount> {
   const response = await apiFetch('/api/v1/accounts', {
     method: 'POST',
@@ -577,6 +583,37 @@ export async function verifyAccount(csrfToken: string, accountId: string): Promi
   return body.data
 }
 
+export async function revealAccount(csrfToken: string, accountId: string): Promise<string> {
+  const response = await apiFetch(`/api/v1/accounts/${accountId}/reveal`, {
+    method: 'POST',
+    headers: {
+      'X-CSRF-Token': csrfToken,
+    },
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to show the password.'))
+  }
+  const body = (await response.json()) as { data: { password: string } }
+  return body.data.password
+}
+
+export async function reconcileAccount(
+  csrfToken: string,
+  accountId: string,
+): Promise<{ account: ManagedAccount; message: string }> {
+  const response = await apiFetch(`/api/v1/accounts/${accountId}/reconcile`, {
+    method: 'POST',
+    headers: {
+      'X-CSRF-Token': csrfToken,
+    },
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to reconcile the account.'))
+  }
+  const body = (await response.json()) as { data: { account: ManagedAccount; message: string } }
+  return body.data
+}
+
 export async function rotateAccount(
   csrfToken: string,
   accountId: string,
@@ -604,6 +641,30 @@ export async function deleteAccount(csrfToken: string, accountId: string): Promi
   if (!response.ok) {
     throw new Error(await readError(response, 'Unable to delete the account.'))
   }
+}
+
+export async function updateAccountAccess(
+  csrfToken: string,
+  accountId: string,
+  start: string | null,
+  end: string | null,
+): Promise<{ account: ManagedAccount; message: string }> {
+  const response = await apiFetch(`/api/v1/accounts/${accountId}/access`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': csrfToken,
+    },
+    body: JSON.stringify({
+      start: start ? start.slice(0, 5) : null,
+      end: end ? end.slice(0, 5) : null,
+    }),
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to update the access hours.'))
+  }
+  const body = (await response.json()) as { data: { account: ManagedAccount; message: string } }
+  return body.data
 }
 
 export async function updateAccount(
@@ -794,6 +855,45 @@ export async function fetchAuditEvents(input: {
     throw new Error(await readError(response, 'Unable to load the audit log.'))
   }
   const body = (await response.json()) as { data: AuditPage }
+  return body.data
+}
+
+export type PasswordPolicy = {
+  rotationIntervalDays: number
+  minLength: number
+  requireUpper: boolean
+  requireLower: boolean
+  requireDigit: boolean
+  requireSymbol: boolean
+  symbols: string
+  excludeAmbiguous: boolean
+}
+
+export async function fetchPasswordPolicy(): Promise<PasswordPolicy> {
+  const response = await apiFetch('/api/v1/password-policy')
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to load the password policy.'))
+  }
+  const body = (await response.json()) as { data: PasswordPolicy }
+  return body.data
+}
+
+export async function savePasswordPolicy(
+  csrfToken: string,
+  policy: PasswordPolicy,
+): Promise<{ policy: PasswordPolicy; message: string }> {
+  const response = await apiFetch('/api/v1/password-policy', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': csrfToken,
+    },
+    body: JSON.stringify(policy),
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to save the password policy.'))
+  }
+  const body = (await response.json()) as { data: { policy: PasswordPolicy; message: string } }
   return body.data
 }
 

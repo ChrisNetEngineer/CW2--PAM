@@ -9,9 +9,12 @@ import {
   fetchAccountSafes,
   fetchAccountTargets,
   fetchAccounts,
+  reconcileAccount,
   requestSession,
+  revealAccount,
   rotateAccount,
   updateAccount,
+  updateAccountAccess,
   verifyAccount,
   type AssignableSafe,
   type AssignableTarget,
@@ -44,6 +47,13 @@ function credentialLabel(state: ManagedAccount['credentialState']): string {
   return 'Unverified'
 }
 
+function accessHoursLabel(account: ManagedAccount): string {
+  if (!account.accessStart || !account.accessEnd) {
+    return 'Any time'
+  }
+  return `${account.accessStart}–${account.accessEnd}`
+}
+
 export function AccountsPage() {
   const { user } = useAuth()
   const navigate = useNavigate()
@@ -59,6 +69,7 @@ export function AccountsPage() {
   const [targetId, setTargetId] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [reconcileAccountChecked, setReconcileAccountChecked] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -66,7 +77,14 @@ export function AccountsPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [verifyingId, setVerifyingId] = useState<string | null>(null)
   const [rotatingId, setRotatingId] = useState<string | null>(null)
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null)
+  const [revealingId, setRevealingId] = useState<string | null>(null)
+  const [revealed, setRevealed] = useState<{ username: string; targetName: string; password: string } | null>(null)
   const [connectingId, setConnectingId] = useState<string | null>(null)
+  const [accessAccount, setAccessAccount] = useState<ManagedAccount | null>(null)
+  const [accessStart, setAccessStart] = useState('')
+  const [accessEnd, setAccessEnd] = useState('')
+  const [savingAccess, setSavingAccess] = useState(false)
 
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
 
@@ -110,7 +128,8 @@ export function AccountsPage() {
       Boolean(account.canConnect) &&
       (account.protocol === 'SSH' || account.protocol === 'RDP') &&
       account.status === 'active' &&
-      account.credentialState === 'verified'
+      account.credentialState === 'verified' &&
+      account.accessOpen
     )
   }
 
@@ -158,6 +177,11 @@ export function AccountsPage() {
       setError('Username must start with a letter or underscore and use only letters, numbers, dots, underscores, or hyphens.')
       return
     }
+    const selectedTarget = targets.find((target) => target.id === targetId)
+    if (reconcileAccountChecked && selectedTarget?.protocol !== 'SSH') {
+      setError('A reconciliation account must use a Debian SSH target.')
+      return
+    }
 
     setError(null)
     setSaving(true)
@@ -167,9 +191,11 @@ export function AccountsPage() {
         targetId,
         username: nextUsername,
         password,
+        purpose: reconcileAccountChecked ? 'reconcile' : 'managed',
       })
       setUsername('')
       setPassword('')
+      setReconcileAccountChecked(false)
       await reload(1)
       setTab('view')
     } catch (caught) {
@@ -197,13 +223,64 @@ export function AccountsPage() {
     }
   }
 
+  function hidePassword() {
+    setRevealed(null)
+  }
+
+  async function handleReveal(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setRevealingId(account.id)
+    try {
+      const revealedPassword = await revealAccount(user.csrfToken, account.id)
+      setRevealed({
+        username: account.username,
+        targetName: account.targetName,
+        password: revealedPassword,
+      })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to show the password.')
+    } finally {
+      setRevealingId(null)
+    }
+  }
+
+  async function handleReconcile(account: ManagedAccount) {
+    if (!user) {
+      return
+    }
+    if (
+      !window.confirm(
+        `Reconcile ${account.username}? The reconciliation account will reset the password through sudo. The new password will be stored and will not be shown.`,
+      )
+    ) {
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setReconcilingId(account.id)
+    try {
+      const reconciled = await reconcileAccount(user.csrfToken, account.id)
+      setNotice(reconciled.message)
+      await reload()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to reconcile the account.')
+      await reload().catch(() => undefined)
+    } finally {
+      setReconcilingId(null)
+    }
+  }
+
   async function handleRotate(account: ManagedAccount) {
     if (!user) {
       return
     }
     if (
       !window.confirm(
-        `Change the password for ${account.username}? A new random password will be stored and never shown. Accounts that share this username on the same server will be updated together.`,
+        `Change the password for ${account.username}? A new random password will be stored. Accounts that share this username on the same server will be updated together.`,
       )
     ) {
       return
@@ -260,6 +337,52 @@ export function AccountsPage() {
     }
   }
 
+  function openAccessHours(account: ManagedAccount) {
+    setAccessAccount(account)
+    setAccessStart(account.accessStart ?? '')
+    setAccessEnd(account.accessEnd ?? '')
+    setError(null)
+  }
+
+  function closeAccessHours() {
+    if (savingAccess) {
+      return
+    }
+    setAccessAccount(null)
+    setAccessStart('')
+    setAccessEnd('')
+  }
+
+  async function handleAccessHours(clear: boolean) {
+    if (!user || !accessAccount) {
+      return
+    }
+    if (!clear && (!accessStart || !accessEnd)) {
+      setError('Choose a start time and an end time, or clear both.')
+      return
+    }
+    setError(null)
+    setNotice(null)
+    setSavingAccess(true)
+    try {
+      const updated = await updateAccountAccess(
+        user.csrfToken,
+        accessAccount.id,
+        clear ? null : accessStart,
+        clear ? null : accessEnd,
+      )
+      setNotice(updated.message)
+      setAccessAccount(null)
+      setAccessStart('')
+      setAccessEnd('')
+      await reload()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to update the access hours.')
+    } finally {
+      setSavingAccess(false)
+    }
+  }
+
   async function handleStatusChange(account: ManagedAccount, status: 'active' | 'disabled' | 'archived') {
     if (!user) {
       return
@@ -290,8 +413,8 @@ export function AccountsPage() {
         </h2>
         <p className="mt-3 text-base text-muted sm:text-lg">
           {administrator
-            ? 'Privileged accounts belong to a safe and a registered target. The password is stored encrypted and is never shown here.'
-            : 'Choose a verified account and connect. The password stays on the server.'}
+            ? 'Privileged accounts belong to a safe and a registered target. The password is stored encrypted and follows the password policy.'
+            : 'Choose a verified account and connect. Show password appears only when you have that permission.'}
         </p>
       </div>
 
@@ -423,6 +546,22 @@ export function AccountsPage() {
                 Enter the current password for this target account. It is submitted once and never returned.
               </span>
             </label>
+            {targets.find((target) => target.id === targetId)?.protocol === 'SSH' ? (
+              <label className="flex items-start gap-3 text-sm font-medium md:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={reconcileAccountChecked}
+                  onChange={(event) => setReconcileAccountChecked(event.target.checked)}
+                  className="mt-1"
+                />
+                <span>
+                  This is the reconciliation account
+                  <span className="mt-1 block font-normal text-muted">
+                    It can reset other passwords on this server through sudo. Users cannot connect with it.
+                  </span>
+                </span>
+              </label>
+            ) : null}
           </div>
           <button
             type="submit"
@@ -443,18 +582,29 @@ export function AccountsPage() {
                 <th className="px-4 py-3 font-medium">Platform</th>
                 <th className="px-4 py-3 font-medium">Status</th>
                 <th className="px-4 py-3 font-medium">Credential</th>
+                <th className="px-4 py-3 font-medium">Last rotated</th>
                 <th className="px-4 py-3 font-medium">Action</th>
               </tr>
             </thead>
             <tbody>
               {accounts.map((account) => (
                 <tr key={account.id} className="border-b border-line last:border-b-0">
-                  <td className="px-4 py-4 font-medium">{account.username}</td>
+                  <td className="px-4 py-4 font-medium">
+                    {account.username}
+                    {account.purpose === 'reconcile' ? (
+                      <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-ink">Reconcile</span>
+                    ) : (
+                      <span className="mt-1 block text-xs font-normal text-muted">{accessHoursLabel(account)}</span>
+                    )}
+                  </td>
                   <td className="px-4 py-4">{account.safeName}</td>
                   <td className="px-4 py-4">{account.targetName}</td>
                   <td className="px-4 py-4">{account.platformName}</td>
                   <td className="px-4 py-4">{statusLabel(account.status)}</td>
                   <td className="px-4 py-4">{credentialLabel(account.credentialState)}</td>
+                  <td className="px-4 py-4 whitespace-nowrap">
+                    {account.lastRotatedAt ? new Date(account.lastRotatedAt).toLocaleString() : 'Not yet'}
+                  </td>
                   <td className="px-4 py-4">
                     <ActionMenu
                       label={`Actions for ${account.username}`}
@@ -471,11 +621,35 @@ export function AccountsPage() {
                           : [
                               {
                                 label: verifyingId === account.id ? 'Verifying...' : 'Verify',
-                                disabled: account.status !== 'active' || verifyingId === account.id || rotatingId === account.id,
+                                disabled:
+                                  account.status !== 'active' ||
+                                  verifyingId === account.id ||
+                                  rotatingId === account.id,
                                 onSelect: () => {
                                   void handleVerify(account)
                                 },
                               },
+                              ...(account.canReconcile
+                                ? [
+                                    {
+                                      label: reconcilingId === account.id ? 'Reconciling...' : 'Reconcile',
+                                      disabled: reconcilingId === account.id,
+                                      onSelect: () => {
+                                        void handleReconcile(account)
+                                      },
+                                    },
+                                  ]
+                                : []),
+                              ...(account.purpose === 'managed'
+                                ? [
+                                    {
+                                      label: 'Access hours',
+                                      onSelect: () => {
+                                        openAccessHours(account)
+                                      },
+                                    },
+                                  ]
+                                : []),
                               {
                                 label: rotatingId === account.id ? 'Changing password...' : 'Change password',
                                 disabled:
@@ -567,6 +741,12 @@ export function AccountsPage() {
                     {account.platformName} · {account.targetName}
                   </p>
                   <p className="mt-1 text-sm text-muted">{account.safeName}</p>
+                  <p className="mt-1 text-sm text-muted">Access hours: {accessHoursLabel(account)}</p>
+                  {!account.accessOpen && account.accessStart && account.accessEnd ? (
+                    <p className="mt-1 text-sm text-ink">
+                      This account can be used from {account.accessStart} to {account.accessEnd}.
+                    </p>
+                  ) : null}
                 </div>
                 <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap gap-2">
@@ -581,8 +761,22 @@ export function AccountsPage() {
                       {credentialLabel(account.credentialState)}
                     </span>
                   </div>
-                  {account.canConnect && (account.protocol === 'SSH' || account.protocol === 'RDP') ? (
+                  {account.canShowPassword || (account.canConnect && (account.protocol === 'SSH' || account.protocol === 'RDP')) ? (
                     <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+                      {account.canShowPassword ? (
+                        <button
+                          type="button"
+                          disabled={revealingId === account.id || !account.accessOpen}
+                          onClick={() => {
+                            void handleReveal(account)
+                          }}
+                          className="inline-flex w-full items-center justify-center rounded-xl border border-line bg-white px-4 py-2.5 text-sm font-medium text-ink hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                        >
+                          {revealingId === account.id ? 'Showing...' : 'Show password'}
+                        </button>
+                      ) : null}
+                      {account.canConnect && (account.protocol === 'SSH' || account.protocol === 'RDP') ? (
+                        <>
                       <button
                         type="button"
                         disabled={account.status !== 'active' || verifyingId === account.id || connectingId === account.id}
@@ -603,6 +797,8 @@ export function AccountsPage() {
                       >
                         {connectingId === account.id ? 'Connecting...' : 'Connect'}
                       </button>
+                        </>
+                      ) : null}
                     </div>
                   ) : (
                     <p className="text-sm text-muted">Connect is not available for this account.</p>
@@ -646,6 +842,126 @@ export function AccountsPage() {
           ) : null}
         </div>
       )}
+      {accessAccount ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onMouseDown={closeAccessHours}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="access-hours-title"
+            className="w-full max-w-md rounded-2xl border border-line bg-white p-6 shadow-lg"
+            onMouseDown={(event) => {
+              event.stopPropagation()
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                closeAccessHours()
+              }
+            }}
+          >
+            <h3 id="access-hours-title" className="text-lg font-semibold">
+              Access hours for {accessAccount.username}
+            </h3>
+            <p className="mt-1 text-sm text-muted">
+              Users can connect and show the password only during these hours. Times use Singapore time. If the start is later than the end, the window continues past midnight.
+            </p>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+              <label className="block text-sm font-medium">
+                From
+                <input
+                  type="time"
+                  value={accessStart}
+                  onChange={(event) => setAccessStart(event.target.value)}
+                  className="mt-2 w-full rounded-xl border border-line px-3 py-2 text-base"
+                />
+              </label>
+              <label className="block text-sm font-medium">
+                To
+                <input
+                  type="time"
+                  value={accessEnd}
+                  onChange={(event) => setAccessEnd(event.target.value)}
+                  className="mt-2 w-full rounded-xl border border-line px-3 py-2 text-base"
+                />
+              </label>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={savingAccess}
+                onClick={() => {
+                  void handleAccessHours(false)
+                }}
+                className="inline-flex rounded-xl bg-brand px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-strong disabled:opacity-70"
+              >
+                {savingAccess ? 'Saving...' : 'Save'}
+              </button>
+              <button
+                type="button"
+                disabled={savingAccess}
+                onClick={() => {
+                  void handleAccessHours(true)
+                }}
+                className="inline-flex rounded-xl border border-line px-4 py-2.5 text-sm font-medium hover:bg-slate-50 disabled:opacity-70"
+              >
+                Allow any time
+              </button>
+              <button
+                type="button"
+                disabled={savingAccess}
+                onClick={closeAccessHours}
+                className="inline-flex rounded-xl border border-line px-4 py-2.5 text-sm font-medium hover:bg-slate-50 disabled:opacity-70"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {revealed ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          onMouseDown={hidePassword}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="revealed-password-title"
+            className="w-full max-w-md rounded-2xl border border-line bg-white p-6 shadow-lg"
+            onMouseDown={(event) => {
+              event.stopPropagation()
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                hidePassword()
+              }
+            }}
+          >
+            <h3 id="revealed-password-title" className="text-lg font-semibold">
+              Password for {revealed.username}
+            </h3>
+            <p className="mt-1 text-sm text-muted">{revealed.targetName}</p>
+            <input
+              readOnly
+              value={revealed.password}
+              aria-label="Current password"
+              autoComplete="off"
+              spellCheck={false}
+              className="mt-4 w-full rounded-xl border border-line bg-slate-50 px-3 py-2 font-mono text-sm"
+            />
+            <button
+              type="button"
+              autoFocus
+              onClick={hidePassword}
+              className="mt-4 inline-flex rounded-xl bg-brand px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-strong"
+            >
+              Hide
+            </button>
+          </div>
+        </div>
+      ) : null}
     </section>
   )
 }

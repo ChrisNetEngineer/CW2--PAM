@@ -9,6 +9,7 @@ import { AuditPage } from '@/pages/AuditPage'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
+import { PasswordPolicyPage } from '@/pages/PasswordPolicyPage'
 import { SafesPage } from '@/pages/SafesPage'
 import { SessionPage } from '@/pages/SessionPage'
 import { SessionsPage } from '@/pages/SessionsPage'
@@ -46,6 +47,7 @@ export default function App() {
               <Route path="safes" element={<SafesPage />} />
               <Route path="targets" element={<TargetsPage />} />
               <Route path="users" element={<UsersPage />} />
+              <Route path="password-policy" element={<PasswordPolicyPage />} />
               <Route path="sessions" element={<SessionsPage />} />
               <Route path="audit" element={<AuditPage />} />
             </Route>

@@ -4,6 +4,8 @@ import { loadConfig } from './config/env.js'
 import { createPool } from './db/pool.js'
 import { createApp } from './app.js'
 import { attachSessionGateway, closeLiveSessions } from './modules/sessions/gateway.js'
+import { startAccountRecoveryLoop } from './modules/accounts/recover.js'
+import { startScheduledRotationLoop } from './modules/accounts/scheduledRotation.js'
 import { reconcileInterruptedSessions } from './modules/sessions/request.js'
 
 const config = loadConfig()
@@ -16,11 +18,16 @@ void reconcileInterruptedSessions(pool).catch(() => {
   console.error('Unable to reconcile interrupted sessions.')
 })
 
+const stopAccountRecovery = startAccountRecoveryLoop(pool, config)
+const stopScheduledRotation = startScheduledRotationLoop(pool, config)
+
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`PAM API listening on http://127.0.0.1:${config.port}`)
 })
 
 async function shutdown(): Promise<void> {
+  stopAccountRecovery()
+  stopScheduledRotation()
   closeLiveSessions()
   server.close()
   await pool.end()

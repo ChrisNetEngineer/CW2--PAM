@@ -6,10 +6,12 @@ import { verifyDebianXrdpPassword } from '../../adapters/debianXrdp.js'
 import type { AppConfig } from '../../config/env.js'
 import { targetRegistrationError } from '../../security/targetAllowlist.js'
 import { generateRotatedPassword } from '../../security/password.js'
+import { loadPasswordPolicy } from '../../security/passwordPolicy.js'
 import { decryptCredential, encryptCredential } from '../../security/vault.js'
 import { writeAuditEvent } from '../audit/write.js'
+import { recoverAccountIfNeeded } from './recover.js'
 
-type RotateTrigger = 'manual' | 'post_session'
+type RotateTrigger = 'manual' | 'post_session' | 'scheduled'
 
 type RotateAccountRow = {
   id: string
@@ -36,7 +38,7 @@ export type RotateAccountResult =
   | { status: 200 }
   | { status: 400 | 404 | 409; message: string }
 
-async function acquireRotateLease(client: PoolClient, accountId: string, ownerId: string): Promise<string | null> {
+async function acquireRotateLease(client: PoolClient, accountId: string, ownerId: string | null): Promise<string | null> {
   await client.query(`DELETE FROM account_leases WHERE account_id = $1 AND expires_at <= NOW()`, [accountId])
   const leaseId = randomUUID()
   try {
@@ -85,6 +87,7 @@ async function loadSiblingAccounts(pool: Pool, address: string, username: string
        LEFT JOIN credentials ON credentials.id = accounts.current_credential_id
       WHERE target_servers.address = $1
         AND accounts.username = $2
+        AND accounts.purpose = 'managed'
         AND accounts.status <> 'archived'
       ORDER BY accounts.id`,
     [address, username],
@@ -141,7 +144,7 @@ export async function rotateManagedAccount(
   config: AppConfig,
   input: {
     accountId: string
-    actorId: string
+    actorId: string | null
     requestId: string
     sourceIp: string | null
     trigger: RotateTrigger
@@ -149,12 +152,29 @@ export async function rotateManagedAccount(
     leaseAlreadyHeld?: boolean
   },
 ): Promise<RotateAccountResult> {
-  const account = await loadAccount(pool, input.accountId)
+  let account = await loadAccount(pool, input.accountId)
   if (!account) {
     return { status: 404, message: 'Unknown account.' }
   }
   if (account.status !== 'active' || !account.target_enabled) {
     return { status: 400, message: 'Only an active account on an enabled target can be rotated.' }
+  }
+  if (!input.leaseAlreadyHeld) {
+    const recovered = await recoverAccountIfNeeded(pool, config, {
+      accountId: account.id,
+      actorId: input.actorId,
+      requestId: input.requestId,
+      sourceIp: input.sourceIp,
+    })
+    if (recovered && recovered.status !== 200) {
+      return recovered
+    }
+    if (recovered) {
+      account = await loadAccount(pool, input.accountId)
+      if (!account) {
+        return { status: 404, message: 'Unknown account.' }
+      }
+    }
   }
   if (
     !account.credential_id ||
@@ -266,7 +286,7 @@ export async function rotateManagedAccount(
       ciphertext: account.ciphertext,
       authTag: account.auth_tag,
     })
-    newPassword = generateRotatedPassword()
+    newPassword = generateRotatedPassword(await loadPasswordPolicy(pool))
 
     const pendingIds = new Map<string, string>()
     const pendingClient = await pool.connect()
@@ -328,40 +348,48 @@ export async function rotateManagedAccount(
     currentPassword = ''
 
     if (changed.outcome !== 'VERIFIED') {
+      const uncertain =
+        changed.outcome === 'TIMEOUT' || changed.outcome === 'UNREACHABLE' || changed.outcome === 'UNKNOWN'
       const failClient = await pool.connect()
       try {
         await failClient.query('BEGIN')
         for (const sibling of siblings) {
-          await failClient.query(
-            `UPDATE credentials
-                SET state = 'rejected',
-                    retired_at = NOW()
-              WHERE account_id = $1
-                AND state = 'pending'`,
-            [sibling.id],
-          )
+          if (!uncertain) {
+            await failClient.query(
+              `UPDATE credentials
+                  SET state = 'rejected',
+                      retired_at = NOW()
+                WHERE account_id = $1
+                  AND state = 'pending'`,
+              [sibling.id],
+            )
+          }
           await failClient.query(
             `UPDATE accounts
-                SET credential_state = CASE WHEN credential_state = 'rotation_pending' THEN 'verified' ELSE credential_state END,
+                SET credential_state = CASE
+                      WHEN $2::boolean THEN 'unknown'
+                      WHEN credential_state = 'rotation_pending' THEN 'verified'
+                      ELSE credential_state
+                    END,
                     updated_at = NOW()
               WHERE id = $1`,
-            [sibling.id],
+            [sibling.id, uncertain || changed.outcome === 'AUTH_REJECTED'],
           )
         }
         if (jobId) {
           await failClient.query(
             `UPDATE rotation_jobs
-                SET status = 'failed',
+                SET status = $3,
                     error_code = $2,
                     finished_at = NOW(),
                     updated_at = NOW()
               WHERE id = $1`,
-            [jobId, changed.outcome],
+            [jobId, changed.outcome, uncertain || changed.outcome === 'AUTH_REJECTED' ? 'needs_recovery' : 'failed'],
           )
         }
         await writeAuditEvent(failClient, {
           actorId: input.actorId,
-          actorType: 'user',
+          actorType: input.actorId ? 'user' : 'system',
           action: 'account.rotate',
           outcome: 'failure',
           requestId: input.requestId,
@@ -379,7 +407,12 @@ export async function rotateManagedAccount(
       } finally {
         failClient.release()
       }
-      return { status: 409, message: 'The target password could not be changed.' }
+      return {
+        status: 409,
+        message: uncertain || changed.outcome === 'AUTH_REJECTED'
+          ? 'The target password could not be changed.'
+          : 'The target password could not be changed.',
+      }
     }
 
     let verifiedAll = true
@@ -429,6 +462,15 @@ export async function rotateManagedAccount(
                   credential_state = $3::varchar,
                   last_verified_at = CASE WHEN $3::varchar = 'verified' THEN NOW() ELSE last_verified_at END,
                   last_rotated_at = NOW(),
+                  next_rotation_at = NOW() + make_interval(secs => COALESCE(
+                    (
+                      SELECT platforms.rotation_interval_seconds
+                        FROM target_servers
+                        JOIN platforms ON platforms.id = target_servers.platform_id
+                       WHERE target_servers.id = accounts.target_id
+                    ),
+                    2592000
+                  )),
                   updated_at = NOW()
             WHERE id = $1`,
           [sibling.id, pendingId, verifiedAll ? 'verified' : 'unknown'],
@@ -449,7 +491,7 @@ export async function rotateManagedAccount(
         }
         await writeAuditEvent(finishClient, {
           actorId: input.actorId,
-          actorType: 'user',
+          actorType: input.actorId ? 'user' : 'system',
           action: 'account.rotate',
           outcome: 'failure',
           requestId: input.requestId,
@@ -475,7 +517,7 @@ export async function rotateManagedAccount(
       }
       await writeAuditEvent(finishClient, {
         actorId: input.actorId,
-        actorType: 'user',
+        actorType: input.actorId ? 'user' : 'system',
         action: 'account.rotate',
         outcome: 'success',
         requestId: input.requestId,

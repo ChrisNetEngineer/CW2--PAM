@@ -1,18 +1,46 @@
 import { randomInt } from 'node:crypto'
-
-const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-const lower = 'abcdefghijkmnopqrstuvwxyz'
-const digits = '23456789'
-const symbols = '-_'
-const alphabet = `${upper}${lower}${digits}${symbols}`
+import { defaultPasswordPolicy, type PasswordPolicy } from './passwordPolicy.js'
 
 function pick(source: string): string {
   return source[randomInt(source.length)] ?? source[0] ?? 'A'
 }
 
-export function generateRotatedPassword(): string {
-  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)]
-  while (chars.length < 24) {
+function characterSets(policy: PasswordPolicy): {
+  upper: string
+  lower: string
+  digits: string
+  symbols: string
+} {
+  return {
+    upper: policy.excludeAmbiguous ? 'ABCDEFGHJKLMNPQRSTUVWXYZ' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    lower: policy.excludeAmbiguous ? 'abcdefghijkmnopqrstuvwxyz' : 'abcdefghijklmnopqrstuvwxyz',
+    digits: policy.excludeAmbiguous ? '23456789' : '0123456789',
+    symbols: policy.symbols,
+  }
+}
+
+export function generateRotatedPassword(policy: PasswordPolicy = defaultPasswordPolicy): string {
+  const sets = characterSets(policy)
+  const required: string[] = []
+  if (policy.requireUpper) {
+    required.push(sets.upper)
+  }
+  if (policy.requireLower) {
+    required.push(sets.lower)
+  }
+  if (policy.requireDigit) {
+    required.push(sets.digits)
+  }
+  if (policy.requireSymbol) {
+    required.push(sets.symbols)
+  }
+  const alphabet = required.join('')
+  if (!alphabet) {
+    throw new Error('Password policy has no usable characters.')
+  }
+
+  const chars = required.map((source) => pick(source))
+  while (chars.length < policy.minLength) {
     chars.push(pick(alphabet))
   }
   for (let index = chars.length - 1; index > 0; index -= 1) {
