@@ -9,6 +9,7 @@ import {
   deleteUser,
   fetchRoles,
   fetchUsers,
+  resetUserMfa,
   updateUser,
   type ManagedUser,
   type RoleOption,
@@ -187,6 +188,22 @@ export function UsersPage() {
       await reload()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to update the user.')
+    }
+  }
+
+  async function handleMfaReset(target: ManagedUser) {
+    if (!user) {
+      return
+    }
+    if (!window.confirm(`Reset the authenticator for ${target.displayName}? They will set it up again the next time they sign in.`)) {
+      return
+    }
+    setError(null)
+    try {
+      await resetUserMfa(user.csrfToken, target.id)
+      await reload()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Unable to reset the authenticator.')
     }
   }
 
@@ -373,6 +390,13 @@ export function UsersPage() {
                           disabled: item.id === user?.id,
                           onSelect: () => {
                             void handleEnabledChange(item)
+                          },
+                        },
+                        {
+                          label: 'Reset authenticator',
+                          disabled: item.id === user?.id,
+                          onSelect: () => {
+                            void handleMfaReset(item)
                           },
                         },
                         {

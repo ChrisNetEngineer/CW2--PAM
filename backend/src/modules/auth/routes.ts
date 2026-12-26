@@ -1,12 +1,13 @@
-import { Router } from 'express'
+import { Router, type Request, type Response } from 'express'
 import type { Pool } from 'pg'
 import { z } from 'zod'
 import type { AppConfig } from '../../config/env.js'
 import { errorBody } from '../../http/errors.js'
 import { consumeRateLimit } from '../../security/rateLimit.js'
 import { tokenDigestMatches } from '../../security/tokens.js'
-import { loginWithPassword } from './login.js'
+import { checkPassword, type LoginSuccess } from './login.js'
 import { revokeSession } from './logout.js'
+import { beginMfaChallenge, confirmMfaEnrollment, verifyMfaCode, verifyMfaRecovery } from './mfa.js'
 import { loadSession } from './session.js'
 
 const loginSchema = z
@@ -15,6 +16,41 @@ const loginSchema = z
     password: z.string().min(1).max(256),
   })
   .strict()
+
+const mfaCodeSchema = z
+  .object({
+    challenge: z.string().trim().min(1).max(128),
+    code: z.string().trim().regex(/^\d{6}$/),
+  })
+  .strict()
+
+const mfaRecoverySchema = z
+  .object({
+    challenge: z.string().trim().min(1).max(128),
+    recoveryCode: z.string().trim().min(8).max(32),
+  })
+  .strict()
+
+function setSessionCookie(res: Response, config: AppConfig, token: string) {
+  res.cookie('pam_session', token, {
+    httpOnly: true,
+    secure: config.cookieSecure,
+    sameSite: 'strict',
+    path: '/',
+    maxAge: config.sessionAbsoluteMs,
+  })
+}
+
+function sessionBody(result: LoginSuccess, recoveryCodes?: string[]) {
+  return {
+    data: {
+      user: result.user,
+      csrfToken: result.csrfToken,
+      expiresAt: result.expiresAt.toISOString(),
+      ...(recoveryCodes ? { recoveryCodes } : {}),
+    },
+  }
+}
 
 export function createAuthRouter(pool: Pool, config: AppConfig): Router {
   const router = Router()
@@ -42,39 +78,124 @@ export function createAuthRouter(pool: Pool, config: AppConfig): Router {
     }
 
     try {
-      const result = await loginWithPassword(pool, config, {
+      const user = await checkPassword(pool, {
         username: parsed.data.username,
         password: parsed.data.password,
         requestId,
         sourceIp,
       })
 
-      if (!result) {
+      if (!user) {
         res.status(401).json(
           errorBody('UNAUTHENTICATED', 'Unable to sign in. Check your details and try again.', requestId),
         )
         return
       }
 
-      res.cookie('pam_session', result.sessionToken, {
-        httpOnly: true,
-        secure: config.cookieSecure,
-        sameSite: 'strict',
-        path: '/',
-        maxAge: config.sessionAbsoluteMs,
-      })
-
+      const challenge = await beginMfaChallenge(pool, config, user)
       res.setHeader('Cache-Control', 'no-store')
-      res.status(200).json({
-        data: {
-          user: result.user,
-          csrfToken: result.csrfToken,
-          expiresAt: result.expiresAt.toISOString(),
-        },
-      })
+      res.status(200).json({ data: challenge })
     } catch {
       res.status(503).json(errorBody('UNAVAILABLE', 'Sign-in is currently unavailable. Try again later.', requestId))
     }
+  })
+
+  async function completeMfa(
+    req: Request,
+    res: Response,
+    run: (input: { requestId: string; sourceIp: string | null }) => Promise<
+      | { ok: true; session: LoginSuccess; recoveryCodes?: string[] }
+      | { ok: false; status: 401 | 429; message: string }
+    >,
+  ) {
+    const requestId = res.locals.requestId as string
+    const origin = req.get('origin')
+
+    if (origin !== config.frontendOrigin) {
+      res.status(403).json(errorBody('FORBIDDEN', 'Access denied', requestId))
+      return
+    }
+
+    try {
+      const result = await run({ requestId, sourceIp: req.ip ?? null })
+      if (!result.ok) {
+        const code = result.status === 429 ? 'RATE_LIMITED' : 'UNAUTHENTICATED'
+        res.status(result.status).json(errorBody(code, result.message, requestId))
+        return
+      }
+
+      setSessionCookie(res, config, result.session.sessionToken)
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(200).json(sessionBody(result.session, result.recoveryCodes))
+    } catch {
+      res.status(503).json(errorBody('UNAVAILABLE', 'Sign-in is currently unavailable. Try again later.', requestId))
+    }
+  }
+
+  router.post('/mfa/confirm', async (req, res) => {
+    const requestId = res.locals.requestId as string
+    const parsed = mfaCodeSchema.safeParse(req.body)
+    if (!parsed.success) {
+      if (req.get('origin') !== config.frontendOrigin) {
+        res.status(403).json(errorBody('FORBIDDEN', 'Access denied', requestId))
+        return
+      }
+      res.status(400).json(errorBody('INVALID_REQUEST', 'Unable to sign in. Check your details and try again.', requestId))
+      return
+    }
+
+    await completeMfa(req, res, ({ requestId: id, sourceIp }) =>
+      confirmMfaEnrollment(pool, config, {
+        challenge: parsed.data.challenge,
+        code: parsed.data.code,
+        requestId: id,
+        sourceIp,
+      }),
+    )
+  })
+
+  router.post('/mfa/verify', async (req, res) => {
+    const requestId = res.locals.requestId as string
+    const parsed = mfaCodeSchema.safeParse(req.body)
+    if (!parsed.success) {
+      if (req.get('origin') !== config.frontendOrigin) {
+        res.status(403).json(errorBody('FORBIDDEN', 'Access denied', requestId))
+        return
+      }
+      res.status(400).json(errorBody('INVALID_REQUEST', 'Unable to sign in. Check your details and try again.', requestId))
+      return
+    }
+
+    await completeMfa(req, res, ({ requestId: id, sourceIp }) =>
+      verifyMfaCode(pool, config, {
+        challenge: parsed.data.challenge,
+        code: parsed.data.code,
+        requestId: id,
+        sourceIp,
+      }),
+    )
+  })
+
+  router.post('/mfa/recover', async (req, res) => {
+    const requestId = res.locals.requestId as string
+    const parsed = mfaRecoverySchema.safeParse(req.body)
+    if (!parsed.success) {
+      if (req.get('origin') !== config.frontendOrigin) {
+        res.status(403).json(errorBody('FORBIDDEN', 'Access denied', requestId))
+        return
+      }
+      res.status(400).json(errorBody('INVALID_REQUEST', 'Unable to sign in. Check your details and try again.', requestId))
+      return
+    }
+
+    await completeMfa(req, res, ({ requestId: id, sourceIp }) =>
+      verifyMfaRecovery(pool, config, {
+        challenge: parsed.data.challenge,
+        recoveryCode: parsed.data.recoveryCode,
+        requestId: id,
+        sourceIp,
+      }),
+    )
   })
 
   router.get('/me', async (req, res) => {

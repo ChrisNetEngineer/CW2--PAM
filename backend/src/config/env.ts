@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 export type AppConfig = {
   nodeEnv: string
   port: number
+  listenHost: string
   frontendOrigin: string
   cookieSecure: boolean
   sessionIdleMs: number
@@ -80,6 +81,7 @@ export function loadConfig(): AppConfig {
   return {
     nodeEnv: process.env.NODE_ENV ?? 'development',
     port,
+    listenHost: process.env.LISTEN_HOST?.trim() || '127.0.0.1',
     frontendOrigin: required('FRONTEND_ORIGIN', process.env.FRONTEND_ORIGIN),
     cookieSecure: (process.env.COOKIE_SECURE ?? 'false') === 'true',
     sessionIdleMs: idleMinutes * 60 * 1000,

@@ -1,8 +1,17 @@
 import argon2 from 'argon2'
-import type { Pool } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import type { AppConfig } from '../../config/env.js'
 import { writeAuditEvent } from '../audit/write.js'
 import { createOpaqueToken, digestToken } from '../../security/tokens.js'
+
+export type AuthenticatedUser = {
+  id: string
+  username: string
+  displayName: string
+  role: string
+  mustChangePassword: boolean
+  authVersion: number
+}
 
 export type LoginSuccess = {
   sessionToken: string
@@ -40,16 +49,15 @@ function dummyHash(): Promise<string> {
   return dummyHashPromise
 }
 
-export async function loginWithPassword(
+export async function checkPassword(
   pool: Pool,
-  config: AppConfig,
   input: {
     username: string
     password: string
     requestId: string
     sourceIp: string | null
   },
-): Promise<LoginSuccess | null> {
+): Promise<AuthenticatedUser | null> {
   const username = input.username.trim().toLowerCase()
   const client = await pool.connect()
 
@@ -83,61 +91,80 @@ export async function loginWithPassword(
       return null
     }
 
-    const sessionToken = createOpaqueToken()
-    const csrfToken = createOpaqueToken()
-    const now = Date.now()
-    const expiresAt = new Date(now + config.sessionIdleMs)
-    const absoluteExpiresAt = new Date(now + config.sessionAbsoluteMs)
-
-    await client.query(
-      `INSERT INTO web_auth_sessions (
-         user_id, token_digest, csrf_digest, expires_at, absolute_expires_at, auth_version
-       ) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [
-        user.id,
-        digestToken(sessionToken),
-        digestToken(csrfToken),
-        expiresAt.toISOString(),
-        absoluteExpiresAt.toISOString(),
-        user.auth_version,
-      ],
-    )
-
-    await client.query(
-      `UPDATE users
-          SET last_login_at = NOW(), updated_at = NOW()
-        WHERE id = $1`,
-      [user.id],
-    )
-
-    await writeAuditEvent(client, {
-      actorId: user.id,
-      actorType: 'user',
-      action: 'auth.login',
-      outcome: 'success',
-      requestId: input.requestId,
-      sourceIp: input.sourceIp,
-      reasonCode: null,
-    })
-
     await client.query('COMMIT')
-
     return {
-      sessionToken,
-      csrfToken,
-      expiresAt,
-      user: {
-        id: user.id,
-        username: user.username_normalized,
-        displayName: user.display_name,
-        role: user.role,
-        mustChangePassword: user.must_change_password,
-      },
+      id: user.id,
+      username: user.username_normalized,
+      displayName: user.display_name,
+      role: user.role,
+      mustChangePassword: user.must_change_password,
+      authVersion: user.auth_version,
     }
   } catch (error) {
     await client.query('ROLLBACK')
     throw error
   } finally {
     client.release()
+  }
+}
+
+export async function openAuthenticatedSession(
+  client: PoolClient,
+  config: AppConfig,
+  user: AuthenticatedUser,
+  input: {
+    requestId: string
+    sourceIp: string | null
+    reasonCode: string | null
+  },
+): Promise<LoginSuccess> {
+  const sessionToken = createOpaqueToken()
+  const csrfToken = createOpaqueToken()
+  const now = Date.now()
+  const expiresAt = new Date(now + config.sessionIdleMs)
+  const absoluteExpiresAt = new Date(now + config.sessionAbsoluteMs)
+
+  await client.query(
+    `INSERT INTO web_auth_sessions (
+       user_id, token_digest, csrf_digest, expires_at, absolute_expires_at, auth_version
+     ) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      user.id,
+      digestToken(sessionToken),
+      digestToken(csrfToken),
+      expiresAt.toISOString(),
+      absoluteExpiresAt.toISOString(),
+      user.authVersion,
+    ],
+  )
+
+  await client.query(
+    `UPDATE users
+        SET last_login_at = NOW(), updated_at = NOW()
+      WHERE id = $1`,
+    [user.id],
+  )
+
+  await writeAuditEvent(client, {
+    actorId: user.id,
+    actorType: 'user',
+    action: 'auth.login',
+    outcome: 'success',
+    requestId: input.requestId,
+    sourceIp: input.sourceIp,
+    reasonCode: input.reasonCode,
+  })
+
+  return {
+    sessionToken,
+    csrfToken,
+    expiresAt,
+    user: {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      role: user.role,
+      mustChangePassword: user.mustChangePassword,
+    },
   }
 }

@@ -21,8 +21,8 @@ void reconcileInterruptedSessions(pool).catch(() => {
 const stopAccountRecovery = startAccountRecoveryLoop(pool, config)
 const stopScheduledRotation = startScheduledRotationLoop(pool, config)
 
-server.listen(config.port, '127.0.0.1', () => {
-  console.log(`PAM API listening on http://127.0.0.1:${config.port}`)
+server.listen(config.port, config.listenHost, () => {
+  console.log(`PAM API listening on http://${config.listenHost}:${config.port}`)
 })
 
 async function shutdown(): Promise<void> {

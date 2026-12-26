@@ -1,0 +1,49 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pam-backend:local
+    container_name: pam-backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      PORT: "8080"
+      LISTEN_HOST: 0.0.0.0
+      FRONTEND_ORIGIN: http://localhost:5173
+      PGHOST: pam-postgres
+      PGPORT: "5432"
+      PGDATABASE: pam
+      PGUSER: pam
+      PG_PASSWORD_FILE: /run/secrets/postgres_password
+      COOKIE_SECURE: "false"
+      SESSION_IDLE_MINUTES: "30"
+      SESSION_ABSOLUTE_HOURS: "8"
+      VAULT_KEY_FILE: /run/secrets/vault_key
+      VAULT_KEY_ID: lab-1
+      TARGET_ALLOWLIST: 192.168.12.0/24,127.0.0.1
+      TARGET_ALLOWED_PORTS: 22,3389
+    volumes:
+      - ../database/secrets/postgres_password.txt:/run/secrets/postgres_password:ro
+      - ../database/secrets/vault_key.txt:/run/secrets/vault_key:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - default
+      - database
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/health/ready').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+networks:
+  database:
+    external: true
+    name: database_default

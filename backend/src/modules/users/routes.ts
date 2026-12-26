@@ -6,6 +6,7 @@ import type { AppConfig } from '../../config/env.js'
 import { errorBody } from '../../http/errors.js'
 import { writeAuditEvent } from '../audit/write.js'
 import { requireAdministrator, requireSession } from '../auth/guard.js'
+import { resetUserMfa } from '../auth/mfa.js'
 
 const createUserSchema = z
   .object({
@@ -352,6 +353,46 @@ export function createUserRouter(pool: Pool, config: AppConfig): Router {
       } finally {
         client.release()
       }
+    } catch {
+      if (!res.headersSent) {
+        res.status(503).json(errorBody('UNAVAILABLE', 'Service unavailable', requestId))
+      }
+    }
+  })
+
+  router.post('/:id/mfa/reset', async (req, res) => {
+    const requestId = res.locals.requestId as string
+    const userId = req.params.id
+
+    if (!z.string().uuid().safeParse(userId).success) {
+      res.status(400).json(errorBody('INVALID_REQUEST', 'Unknown user.', requestId))
+      return
+    }
+
+    try {
+      const session = await requireSession(pool, config, req, res, { requireCsrf: true })
+      if (!session || !requireAdministrator(session, res)) {
+        return
+      }
+
+      const result = await resetUserMfa(pool, {
+        userId,
+        actorId: session.id,
+        requestId,
+        sourceIp: req.ip ?? null,
+      })
+
+      if (result === 'self') {
+        res.status(409).json(errorBody('CONFLICT', 'You cannot reset your own authenticator.', requestId))
+        return
+      }
+      if (result === 'missing') {
+        res.status(404).json(errorBody('NOT_FOUND', 'Unknown user.', requestId))
+        return
+      }
+
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(204).send()
     } catch {
       if (!res.headersSent) {
         res.status(503).json(errorBody('UNAVAILABLE', 'Service unavailable', requestId))

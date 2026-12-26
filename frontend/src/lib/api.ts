@@ -161,6 +161,18 @@ export async function updateUser(
   return body.data
 }
 
+export async function resetUserMfa(csrfToken: string, userId: string): Promise<void> {
+  const response = await apiFetch(`/api/v1/users/${userId}/mfa/reset`, {
+    method: 'POST',
+    headers: {
+      'X-CSRF-Token': csrfToken,
+    },
+  })
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Unable to reset the authenticator.'))
+  }
+}
+
 export async function deleteUser(csrfToken: string, userId: string): Promise<void> {
   const response = await apiFetch(`/api/v1/users/${userId}`, {
     method: 'DELETE',
